@@ -573,6 +573,35 @@ func (p *Pool) handleDeviceTierUpdate(
 	return true
 }
 
+// mappedRequestKeys returns the distinct request keys of engineKeys, or nil
+// unless every engine key resolves to one.
+func (p *Pool) mappedRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) []kvblock.BlockHash {
+	seen := make(map[kvblock.BlockHash]struct{}, len(engineKeys))
+	requestKeys := make([]kvblock.BlockHash, 0, len(engineKeys))
+	for _, ek := range engineKeys {
+		rk, err := p.index.GetRequestKey(ctx, ek)
+		if err != nil {
+			return nil
+		}
+		if _, ok := seen[rk]; !ok {
+			seen[rk] = struct{}{}
+			requestKeys = append(requestKeys, rk)
+		}
+	}
+	if len(requestKeys) == 0 {
+		return nil
+	}
+	return requestKeys
+}
+
+// engineBlockSize is ev's engine block size, derived from its tokens when unset.
+func engineBlockSize(ev *BlockStoredEvent) int {
+	if ev.BlockSize <= 0 && len(ev.BlockHashes) > 0 {
+		return len(ev.Tokens) / len(ev.BlockHashes)
+	}
+	return ev.BlockSize
+}
+
 // processEventBatch processes a batch of events using type switches.
 func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -653,6 +682,22 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			engineKeys := make([]kvblock.BlockHash, len(ev.BlockHashes))
 			for i, hash := range ev.BlockHashes {
 				engineKeys[i] = kvblock.BlockHash(hash)
+			}
+
+			// A store from another tier for blocks the index already maps adds
+			// residency to their request keys. Its tokens can arrive without the
+			// extra keys of the first store, and recomputing would remap the blocks.
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
+				engineBlockSize(ev) <= p.tokenProcessor.BlockSize() {
+				if requestKeys := p.mappedRequestKeys(ctx, engineKeys); requestKeys != nil {
+					if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+						debugLogger.Error(err, "Failed to add device-tier store to index",
+							"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+						continue
+					}
+					p.dedup.trackStore(storeScope, ev.BlockHashes)
+					continue
+				}
 			}
 
 			parentRequestKey := kvblock.EmptyBlockHash
