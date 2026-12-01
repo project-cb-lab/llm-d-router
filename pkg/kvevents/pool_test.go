@@ -588,9 +588,9 @@ func TestCanonicalWritePath_InteriorParentBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("a_child_of_an_interior_block_is_skipped", func(t *testing.T) {
+	t.Run("a_child_of_an_interior_block_chains_from_its_canonical_block", func(t *testing.T) {
 		ctx := logging.NewTestLoggerIntoContext(context.Background())
-		pool, idx, _ := store(t)
+		pool, idx, canonicalKeys := store(t)
 		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
 			cacheKindLabel(""), "unresolved_sub_canonical_parent")
 		before := counterValue(t, skipped)
@@ -604,9 +604,14 @@ func TestCanonicalWritePath_InteriorParentBlock(t *testing.T) {
 			},
 		}}, "pod-a", "test-model")
 
-		assert.Equal(t, 1.0, counterValue(t, skipped)-before)
-		_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[0]))
-		assert.Error(t, err, "a child chained inside a canonical block is not indexed")
+		assert.Equal(t, 0.0, counterValue(t, skipped)-before)
+		rk, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", childKeys[0]))
+		require.NoError(t, err, "child block 0 ends canonical block 0")
+		assert.Equal(t, canonicalKeys[0], rk)
+		for _, k := range childKeys[1:] {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", k))
+			assert.Error(t, err, "a child block ending inside canonical block 1 names no request key")
+		}
 	})
 
 	t.Run("another_pods_recompute_leaves_the_boundary_block_alone", func(t *testing.T) {
