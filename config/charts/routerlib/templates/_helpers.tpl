@@ -898,6 +898,9 @@ release namespace and cluster domain).
 {{- range $i, $r := ($coord.profileRouters | default list) -}}
   {{- $profile := toString (index $r "profile" | default "") -}}
   {{- $service := toString (index $r "service" | default "") -}}
+  {{- if index $r "router" -}}
+    {{- $service = printf "%s-%s-epp-discovery" (include "llm-d-router.baseName" $ | trunc 40) $profile -}}
+  {{- end -}}
   {{- $host := $service -}}
   {{- if not (contains "." $service) -}}
     {{- $host = printf "%s.%s.svc.%s" $service $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
@@ -954,14 +957,20 @@ Coordinator validations.
   {{- $profiles := dict -}}
   {{- range $i, $r := ($coord.profileRouters | default list) -}}
     {{- if not (kindIs "map" $r) -}}
-      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] must be a map with profile and service" $i) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] must be a map with profile and service or router" $i) -}}
     {{- end -}}
     {{- $profile := toString (index $r "profile" | default "") -}}
     {{- if not $profile -}}
       {{- fail (printf ".Values.router.coordinator.profileRouters[%d].profile is required" $i) -}}
     {{- end -}}
-    {{- if not (index $r "service") -}}
-      {{- fail (printf ".Values.router.coordinator.profileRouters[%d].service is required" $i) -}}
+    {{- if and (index $r "service") (index $r "router") -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] sets both service and router: router renders the EPP in this release, service names one outside it" $i) -}}
+    {{- end -}}
+    {{- if not (or (index $r "service") (index $r "router")) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] needs service (an EPP outside this release) or router (an EPP rendered in it)" $i) -}}
+    {{- end -}}
+    {{- if and (index $r "router") (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $profile)) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d].profile %q names the in-release EPP's objects: lowercase letters, digits and -" $i $profile) -}}
     {{- end -}}
     {{- $cluster := regexReplaceAll "[^a-zA-Z0-9_]" $profile "_" -}}
     {{- if hasKey $profiles $cluster -}}
@@ -988,4 +997,26 @@ Coordinator validations.
     {{- end -}}
   {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+The router values of an in-release profile router (root: the release context, entry: a
+router.coordinator.profileRouters entry with a router map), and its release name. The release's
+router values with entry.router merged over them (maps merge, lists and scalars are replaced), then
+no proxy, no coordinator, no fullnameOverride, and the EPP's discovery Service on.
+*/}}
+{{- define "llm-d-router.coordinator.profileRouterContext" -}}
+{{- $root := .root -}}
+{{- $router := mergeOverwrite (deepCopy $root.Values.router) (deepCopy .entry.router) -}}
+{{- $_ := set $router "fullnameOverride" "" -}}
+{{- $proxy := deepCopy ($router.proxy | default dict) -}}
+{{- $_ = set $proxy "enabled" false -}}
+{{- $_ = set $proxy "mode" "sidecar" -}}
+{{- $_ = set $router "proxy" $proxy -}}
+{{- $_ = set $router "coordinator" (dict "enabled" false) -}}
+{{- $epp := $router.epp | default dict -}}
+{{- $_ = set $epp "discoveryService" (merge (dict "enabled" true) ($epp.discoveryService | default dict)) -}}
+{{- $_ = set $router "epp" $epp -}}
+{{- $name := printf "%s-%s" (include "llm-d-router.baseName" $root | trunc 40) (toString .entry.profile) -}}
+{{- toYaml (dict "name" $name "router" $router) -}}
 {{- end -}}

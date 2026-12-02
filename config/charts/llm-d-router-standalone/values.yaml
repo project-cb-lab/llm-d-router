@@ -934,9 +934,10 @@ router:
   #                          EPP of a profileRouters entry when the leg's profileHeader names its profile.
   # The proxy Service gets a port named gateway, and the coordinator's gateway.address points at it.
   #
-  # A common layout is two releases: one with the prefill EPP config, the proxy and the coordinator, and
-  # one with the decode EPP config, router.proxy.enabled=false and router.epp.discoveryService.enabled=true,
-  # named here as the decode profile router.
+  # For prefill/decode, one release holds both EPPs: this release's EPP takes the prefill legs and a
+  # profileRouters entry with a router map renders the decode EPP. Or use two releases: the second with
+  # the decode EPP config, router.proxy.enabled=false and router.epp.discoveryService.enabled=true, named
+  # here by service.
   coordinator:
     enabled: false
     replicas: 2
@@ -961,15 +962,24 @@ router:
     gatewayPort: 8082
     # The header that names a leg's scheduling profile; the coordinator sets it on every leg.
     profileHeader: x-llm-d-epp-profile
-    # EPPs outside this release, by profile. A leg whose profileHeader equals profile is processed by
-    # that EPP; every other leg by this release's EPP. service is a Service name in the release
-    # namespace or a full host name: for another release of this chart, its <release>-discovery
-    # Service (router.epp.discoveryService.enabled=true). The EPP must serve like this release's (same
-    # router.epp.flags.secure-serving and health port).
+    # EPPs by profile. A leg whose profileHeader equals profile is processed by that EPP; every other
+    # leg by this release's EPP. Each entry names its EPP one of two ways:
+    #   service  an EPP outside this release: a Service name in the release namespace or a full host
+    #            name; for another release of this chart, its <release>-epp-discovery Service
+    #            (router.epp.discoveryService.enabled=true). It must serve like this release's (same
+    #            router.epp.flags.secure-serving and health port).
+    #   router   an EPP rendered in this release, as a release named <release>-<profile> would render
+    #            it: this release's router values with this map merged over them (maps merge, lists and
+    #            scalars are replaced), without proxy or coordinator, with its discovery Service. Its
+    #            objects are <release>-<profile>-epp*, its InferencePool <release>-<profile>.
     # profileRouters:
     #   - profile: decode
     #     service: my-model-decode-epp-discovery
     #     port: 9002        # default
+    #   - profile: decode
+    #     router:
+    #       modelServers: {matchLabels: {app: my-model, llm-d.ai/role: decode}}
+    #       epp: {pluginsCustomConfig: {custom-plugins.yaml: "..."}}
     profileRouters: []
 
     # How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's

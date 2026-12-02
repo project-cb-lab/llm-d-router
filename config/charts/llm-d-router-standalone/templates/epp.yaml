@@ -20,3 +20,43 @@
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-router.rbac" . }}
 {{ include "llm-d-router.inferencepool-resource" . }}
+{{- /*
+In-release profile routers: each router.coordinator.profileRouters entry with a router map renders one more
+EPP in this release, as a release named <release>-<profile> would: the release's router values with the
+entry's router map merged over them, no proxy, no coordinator, and its discovery Service for this
+release's proxy.
+*/}}
+{{- if (.Values.router.coordinator | default dict).enabled }}
+{{- range $r := (.Values.router.coordinator.profileRouters | default list) }}
+{{- if and (kindIs "map" $r) (index $r "router") }}
+{{- $ctx := include "llm-d-router.coordinator.profileRouterContext" (dict "root" $ "entry" $r) | fromYaml }}
+{{- $sub := dict "Values" (dict "router" $ctx.router) "Release" (merge (dict "Name" $ctx.name) (deepCopy $.Release)) "Chart" $.Chart "Capabilities" $.Capabilities "Template" $.Template "Files" $.Files }}
+---
+{{ include "llm-d-router.validations.epp" $sub }}
+---
+{{ include "llm-d-router.validations.standalone" $sub }}
+---
+{{ include "llm-d-epp.config" $sub }}
+---
+{{ include "llm-d-epp.deployment" $sub }}
+---
+{{ include "llm-d-epp.hpa" $sub }}
+---
+{{ include "llm-d-epp.pod-disruption-budget" $sub }}
+---
+{{ include "llm-d-epp.leader-election-rbac" $sub }}
+---
+{{ include "llm-d-epp.sa-token-secret" $sub }}
+---
+{{ include "llm-d-epp.service" $sub }}
+---
+{{ include "llm-d-epp.service-monitor" $sub }}
+---
+{{ include "llm-d-router.rbac" $sub }}
+---
+{{ include "llm-d-router-standalone.rbac" $sub }}
+---
+{{ include "llm-d-router.inferencepool-resource" $sub }}
+{{- end }}
+{{- end }}
+{{- end }}
