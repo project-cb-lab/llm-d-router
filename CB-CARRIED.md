@@ -11,3 +11,4 @@ weeks; drop a commit once its PR merges. When this list is empty, switch to an u
 | --- | --- | --- |
 | feat(chart): pin router images by digest | llm-d/llm-d-router#4497 | `image.digest` on EPP, tokenizer and latency-predictor images |
 | feat(chart): Envoy upstream idle timeout and extra routes | llm-d/llm-d-router#4813 | `router.proxy.upstreamIdleTimeout`, `router.proxy.extraRoutes` |
+| feat(chart): coordinator for disaggregated serving in the standalone chart | llm-d/llm-d-router#4821 | `router.coordinator.*` (coordinator, Envoy gateway listener, `profileRouters`), `router.epp.discoveryService.enabled` |
