@@ -1,8 +1,10 @@
-# releases/cb-2026.11
+# releases/cb-2026.12.01
 
-Upstream `llm-d/llm-d-router` main at `c4c19e6c` (2026-11-27) plus the commits below. It contains every
-cherry-pick the v1.0.0-based branches carry: 32 of the 35 are merged upstream and in the base, the rest are
-in this table. Inventory as of 2026-11-30.
+Upstream `llm-d/llm-d-router` main at `c4c19e6c` (2026-11-27) plus the commits below: every router
+commit any CB deployment runs (GLM 5.3, DeepSeek V4.1 Flash, Inkling-2-Small, Muse-Spark-Open, Granite), and the
+chart changes of `releases/cb-chart-2026.12.01`. It continues `releases/cb-2026.11` (the serving build `300c8a75`
+plus #4781 and the aggregated-in-P/D commit) with #4807 and the two chart PRs. Of the 35 picks the v1.0.0-based
+branches carry, 32 are merged upstream and in the base; the rest are in this table. Inventory as of 2026-12-01.
 
 Rules: add a fix with `git cherry-pick -x` and a row here; prefer commits that are also upstream PRs. When a
 row's PR merges, the next branch takes it from the base.
@@ -24,11 +26,15 @@ row's PR merges, the next branch takes it from the base.
 | feat(metrics): name the filter behind filtered GPU miss tokens | none | `filter` label on the GPU miss counter |
 | fix(kvevents): keep request keys when another tier stores mapped blocks | #4781, open | image blocks on the CPU tier keep their keys; not on #4466's anchored path |
 | feat(epp): serve aggregated engines from a P/D router | none | `selfPrefillSelector`, `combinedRoles` |
+| fix(coordinator): return the upstream error message for an upstream 4xx | #4807, open | the client sees the model server's message for a render or prefill 4xx |
+| feat(chart): Envoy upstream idle timeout and extra routes | #4813, open | `router.proxy.upstreamIdleTimeout`, `router.proxy.extraRoutes` |
+| feat(chart): coordinator for disaggregated serving in the standalone chart | #4821, open | `router.coordinator.*`, `router.epp.discoveryService.enabled`; the self ext_proc cluster keeps #4549's configured port |
 
 ## In the base, carried on v1.0.0 before
 
 #3437, #3456, #3459, #3473, #3484, #3494, #3537, #3541, #3560, #3576, #3587, #3650, #3670, #3694, #3696,
-#3706, #3711, #3812, #3910, #3911, #3926, #3927, #3975, #4077, #4108, #4117.
+#3706, #3711, #3812, #3910, #3911, #3926, #3927, #3975, #4077, #4108, #4117. The chart's image digests
+(#4497) are in the base too.
 
 ## Moving a config from a v1.0.0 branch
 
