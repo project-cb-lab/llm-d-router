@@ -1,6 +1,6 @@
-# releases/cb-chart-2026.12.01: what this branch carries on top of upstream main
+# cb-chart-release-12.02.2026: what this branch carries on top of upstream main
 
-Branch `cb-chart-profile-routers-envoy` (`releases/cb-chart-2026.12.01`, continues `cb-chart`) of project-cb-lab/llm-d-router is upstream `llm-d/llm-d-router` main plus the chart
+Branch `cb-chart-release-12.02.2026` (continues `releases/cb-chart-2026.12.01` and `cb-chart`; tracked by its PR into `upstream-main-9eca888f`) of project-cb-lab/llm-d-router is upstream `llm-d/llm-d-router` main plus the chart
 changes below, built and published to `oci://us.icr.io/llmd/charts` by curvebender-tools'
 `build-router.yaml` (version `<release>-sha.<short>`).
 
