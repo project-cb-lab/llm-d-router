@@ -177,8 +177,11 @@ ServiceMonitor that reads it must use this helper.
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
 {{- $proxy := .Values.router.proxy | default dict -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
-  {{- if eq (include "llm-d-router.epp.allActive" .) "true" -}}
+{{- $explicit := dig "discoveryService" "enabled" false (.Values.router.epp | default dict) -}}
+{{- if and (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
+  {{- if $explicit -}}
+    {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
+  {{- else if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (eq (include "llm-d-router.epp.allActive" .) "true") -}}
     {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
   {{- end -}}
 {{- end -}}
@@ -462,6 +465,19 @@ Standalone uses proxy presets merged with explicit proxy overrides.
     {{- $_ := set $resolved "ports" $resolvedPorts -}}
   {{- end -}}
 {{- end -}}
+{{- if and (eq (include "llm-d-router.coordinator.enabled" .) "true") (eq (include "llm-d-router.proxyType" .) "envoy") -}}
+  {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
+  {{- $ports := index $resolved "ports" | default list -}}
+  {{- $present := false -}}
+  {{- range $ports -}}
+    {{- if eq (int .containerPort) $gatewayPort -}}
+      {{- $present = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $present -}}
+    {{- $_ := set $resolved "ports" (append $ports (dict "containerPort" $gatewayPort "name" (printf "http-%d" $gatewayPort))) -}}
+  {{- end -}}
+{{- end -}}
 {{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
 {{- end -}}
@@ -531,6 +547,33 @@ services:
     {{- range $servicePort := $servicePorts }}
     {{ $servicePort }}: {{ $servicePort }}
     {{- end }}
+{{- end -}}
+
+{{/*
+Container image reference for an image values block with registry, repository, tag and an
+optional digest. Called with (dict "image" <block> "path" "<values path>"); the path names the
+block in render errors.
+
+A non-empty digest pins the image and replaces the tag: registry/repository@digest. The tag is
+dropped rather than kept as registry/repository:tag@digest because CRI-O (containers/image)
+rejects references that carry both. The digest must follow the OCI grammar
+(algorithm:encoded), and a sha256 digest must be 64 lowercase hex characters, so a typo fails the
+render instead of the image pull.
+*/}}
+{{- define "llm-d-router.image" -}}
+{{- $image := .image -}}
+{{- $digest := toString ($image.digest | default "") -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^[a-z0-9]+([+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$" $digest) -}}
+{{- fail (printf ".Values.%s.digest must be an OCI digest such as sha256:<64 hex characters>, got %q" .path $digest) -}}
+{{- end -}}
+{{- if and (hasPrefix "sha256:" $digest) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) -}}
+{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, got %q" .path $digest) -}}
+{{- end -}}
+{{- printf "%s/%s@%s" $image.registry $image.repository $digest -}}
+{{- else -}}
+{{- printf "%s/%s:%s" $image.registry $image.repository (toString $image.tag) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -817,4 +860,163 @@ checksum/config: {{ include "llm-d-epp.config" . | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Coordinator (router.coordinator): names, labels and derived settings.
+*/}}
+{{- define "llm-d-router.coordinator.enabled" -}}
+{{- if dig "enabled" false (.Values.router.coordinator | default dict) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinatorName" -}}
+{{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
+{{ $base }}-coordinator
+{{- end -}}
+
+{{- define "llm-d-router.coordinatorSelectorLabels" -}}
+llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.gatewayPort" -}}
+{{- dig "gatewayPort" 8082 (.Values.router.coordinator | default dict) | int -}}
+{{- end -}}
+
+{{/*
+The coordinator's profile routers, normalized: a list of {profile, cluster, host, port}. cluster is the
+Envoy cluster name (ext_proc_<profile>), host a full DNS name (a bare Service name is qualified with the
+release namespace and cluster domain).
+*/}}
+{{- define "llm-d-router.coordinator.profileRouters" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- $out := list -}}
+{{- if $coord.enabled -}}
+{{- range $i, $r := ($coord.profileRouters | default list) -}}
+  {{- $profile := toString (index $r "profile" | default "") -}}
+  {{- $service := toString (index $r "service" | default "") -}}
+  {{- if index $r "router" -}}
+    {{- $service = printf "%s-%s-epp-discovery" (include "llm-d-router.baseName" $ | trunc 40) $profile -}}
+  {{- end -}}
+  {{- $host := $service -}}
+  {{- if not (contains "." $service) -}}
+    {{- $host = printf "%s.%s.svc.%s" $service $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
+  {{- end -}}
+  {{- $cluster := printf "ext_proc_%s" (regexReplaceAll "[^a-zA-Z0-9_]" $profile "_") -}}
+  {{- $out = append $out (dict "profile" $profile "service" $service "cluster" $cluster "host" $host "port" (int (index $r "port" | default 9002))) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{/*
+The coordinator config: router.coordinator.config with the chart-owned server keys set and
+gateway.address defaulting to this release's proxy gateway listener.
+*/}}
+{{- define "llm-d-router.coordinator.config" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- $cfg := deepCopy ($coord.config | default dict) -}}
+{{- $server := index $cfg "server" | default dict -}}
+{{- $_ := set $server "listen_addr" (printf ":%d" (int ($coord.port | default 8081))) -}}
+{{- $_ = set $server "metrics_port" (int ($coord.metricsPort | default 9090)) -}}
+{{- $_ = set $server "secure_serving" (ne (toString $coord.secureServing) "false") -}}
+{{- $_ = set $cfg "server" $server -}}
+{{- $gateway := index $cfg "gateway" | default dict -}}
+{{- if not (index $gateway "address") -}}
+  {{- $_ = set $gateway "address" (printf "http://%s.%s.svc.%s:%d" (include "llm-d-router.proxyName" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") (include "llm-d-router.coordinator.gatewayPort" . | int)) -}}
+{{- end -}}
+{{- $_ = set $cfg "gateway" $gateway -}}
+{{- toYaml $cfg -}}
+{{- end -}}
+
+{{/*
+Coordinator validations.
+*/}}
+{{- define "llm-d-router.validations.coordinator" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- if $coord.enabled -}}
+  {{- $proxy := .Values.router.proxy | default dict -}}
+  {{- if not (and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service")) -}}
+    {{- fail ".Values.router.coordinator.enabled requires the Envoy proxy in service mode (router.proxy.enabled=true, proxyType=envoy, mode=service): the coordinator sends its legs through the proxy's gateway listener" -}}
+  {{- end -}}
+  {{- if eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true" -}}
+    {{- fail ".Values.router.proxy.failOpen must be false when .Values.router.coordinator.enabled: a leg that skips EPP reaches a model server without its scheduling profile" -}}
+  {{- end -}}
+  {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
+  {{- if or (eq $gatewayPort 8081) (eq $gatewayPort 19001) (eq $gatewayPort 19000) -}}
+    {{- fail (printf ".Values.router.coordinator.gatewayPort %d collides with a proxy port (8081, 19000, 19001)" $gatewayPort) -}}
+  {{- end -}}
+  {{- range $servicePort := (.Values.router.extraServicePorts | default (list)) -}}
+    {{- if eq (toString (index $servicePort "name")) "gateway" -}}
+      {{- fail ".Values.router.extraServicePorts must not name a port \"gateway\" when .Values.router.coordinator.enabled: the chart adds it" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $profiles := dict -}}
+  {{- range $i, $r := ($coord.profileRouters | default list) -}}
+    {{- if not (kindIs "map" $r) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] must be a map with profile and service or router" $i) -}}
+    {{- end -}}
+    {{- $profile := toString (index $r "profile" | default "") -}}
+    {{- if not $profile -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d].profile is required" $i) -}}
+    {{- end -}}
+    {{- if and (index $r "service") (index $r "router") -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] sets both service and router: router renders the EPP in this release, service names one outside it" $i) -}}
+    {{- end -}}
+    {{- if not (or (index $r "service") (index $r "router")) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d] needs service (an EPP outside this release) or router (an EPP rendered in it)" $i) -}}
+    {{- end -}}
+    {{- if and (index $r "router") (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $profile)) -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters[%d].profile %q names the in-release EPP's objects: lowercase letters, digits and -" $i $profile) -}}
+    {{- end -}}
+    {{- $cluster := regexReplaceAll "[^a-zA-Z0-9_]" $profile "_" -}}
+    {{- if hasKey $profiles $cluster -}}
+      {{- fail (printf ".Values.router.coordinator.profileRouters: profile %q is listed twice (or maps to the same Envoy cluster as another)" $profile) -}}
+    {{- end -}}
+    {{- $_ := set $profiles $cluster true -}}
+  {{- end -}}
+  {{- range $k, $_ := ($coord.podLabels | default dict) -}}
+    {{- if or (eq $k "llm-d-router-coordinator") (eq $k "app.kubernetes.io/name") (eq $k "app.kubernetes.io/version") -}}
+      {{- fail (printf ".Values.router.coordinator.podLabels must not set chart-owned label %q" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $cfg := $coord.config | default dict -}}
+  {{- $server := index $cfg "server" | default dict -}}
+  {{- range $k := list "listen_addr" "metrics_port" "secure_serving" -}}
+    {{- if hasKey $server $k -}}
+      {{- fail (printf ".Values.router.coordinator.config.server.%s is set by the chart; use router.coordinator.port, metricsPort and secureServing" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $coord "minReadySeconds" -}}
+    {{- $mrs := int $coord.minReadySeconds -}}
+    {{- if or (lt $mrs 0) (gt $mrs 599) -}}
+      {{- fail ".Values.router.coordinator.minReadySeconds must be a whole number from 0 to 599" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The router values of an in-release profile router (root: the release context, entry: a
+router.coordinator.profileRouters entry with a router map), and its release name. The release's
+router values with entry.router merged over them (maps merge, lists and scalars are replaced), then
+no proxy, no coordinator, no fullnameOverride, and the EPP's discovery Service on.
+*/}}
+{{- define "llm-d-router.coordinator.profileRouterContext" -}}
+{{- $root := .root -}}
+{{- $router := mergeOverwrite (deepCopy $root.Values.router) (deepCopy .entry.router) -}}
+{{- $_ := set $router "fullnameOverride" "" -}}
+{{- $proxy := deepCopy ($router.proxy | default dict) -}}
+{{- $_ = set $proxy "enabled" false -}}
+{{- $_ = set $proxy "mode" "sidecar" -}}
+{{- $_ = set $router "proxy" $proxy -}}
+{{- $_ = set $router "coordinator" (dict "enabled" false) -}}
+{{- $epp := $router.epp | default dict -}}
+{{- $_ = set $epp "discoveryService" (merge (dict "enabled" true) ($epp.discoveryService | default dict)) -}}
+{{- $_ = set $router "epp" $epp -}}
+{{- $name := printf "%s-%s" (include "llm-d-router.baseName" $root | trunc 40) (toString .entry.profile) -}}
+{{- toYaml (dict "name" $name "router" $router) -}}
 {{- end -}}
