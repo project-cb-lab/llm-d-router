@@ -142,10 +142,6 @@ router:
     # includes every EPP pod start. Envoy defaults it to 60s; empty uses
     # healthCheckInterval.
     healthCheckNoTrafficInterval: ""
-    # gRPC health service Envoy asks for. "readiness" asks the EPP's readiness
-    # service, the one the kubelet probes.
-    healthCheckServiceName: "envoy.service.ext_proc.v3.ExternalProcessor"
-
     # EPP clusters reached through a headless Service (all-active EPPs, profile routers).
     # Envoy keeps a host that has left DNS until its health checks fail too, so a
     # killed EPP keeps getting requests for interval x unhealthyThreshold.
@@ -154,8 +150,6 @@ router:
       dnsRefreshRate: ""
       # Drop a host as soon as it leaves DNS, even while its health check passes.
       ignoreHealthOnHostRemoval: false
-      # AUTO, V4_ONLY, V6_ONLY, V4_PREFERRED or ALL; empty keeps Envoy's default.
-      dnsLookupFamily: ""
       # Percent of healthy EPP hosts below which Envoy routes to unhealthy ones
       # too. 0: never. Empty keeps Envoy's default (50) unless failOpen sets 0.
       healthyPanicThreshold: ""
@@ -165,10 +159,6 @@ router:
     # instead of hanging them. Empty: none. For example:
     #   {keepalive_time: 30, keepalive_interval: 5, keepalive_probes: 3}
     upstreamTcpKeepalive: {}
-
-    # Route idle_timeout (no bytes either way) on routes to model servers. It caps
-    # silence, not total time. Non-streaming requests send nothing until they finish.
-    routeIdleTimeout: "86400s"
 
     # OpenTelemetry tracing for the Envoy proxy. When enabled, Envoy creates a
     # span per request and propagates the trace context on the ext_proc gRPC
@@ -360,7 +350,7 @@ router:
                                         route:
                                           cluster: coordinator
                                           timeout: 86400s
-                                          idle_timeout: {{ .Values.router.proxy.routeIdleTimeout | default "86400s" }}
+                                          idle_timeout: 86400s
                               http_filters:
                                 - name: envoy.filters.http.router
                                   typed_config:
@@ -464,7 +454,7 @@ router:
                                         route:
                                           cluster: original_destination_cluster
                                           timeout: 86400s
-                                          idle_timeout: {{ $.Values.router.proxy.routeIdleTimeout | default "86400s" }}
+                                          idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
                                         typed_per_filter_config:
@@ -489,7 +479,7 @@ router:
                                         route:
                                           cluster: original_destination_cluster
                                           timeout: 86400s
-                                          idle_timeout: {{ .Values.router.proxy.routeIdleTimeout | default "86400s" }}
+                                          idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
                                         typed_per_filter_config:
@@ -504,7 +494,7 @@ router:
                                         route:
                                           cluster: inference_pool_fallback
                                           timeout: 86400s
-                                          idle_timeout: {{ .Values.router.proxy.routeIdleTimeout | default "86400s" }}
+                                          idle_timeout: 86400s
                                           upgrade_configs:
                                             - upgrade_type: websocket
                                         # Internal routing and screening headers (pkg/epp/util/request/headers.go).
@@ -710,17 +700,16 @@ router:
                     {{- with $disc.dnsRefreshRate }}
                     dns_refresh_rate: {{ . }}
                     {{- end }}
-                    {{- with $disc.dnsLookupFamily }}
-                    dns_lookup_family: {{ . }}
-                    {{- end }}
                     {{- if $disc.ignoreHealthOnHostRemoval }}
                     # Drop an EPP as soon as it leaves DNS, without waiting for its health checks to fail.
                     ignore_health_on_host_removal: true
                     {{- end }}
-                    {{- if and (not $fallback) (hasKey $disc "healthyPanicThreshold") (ne (toString $disc.healthyPanicThreshold) "") (ne (toString $disc.healthyPanicThreshold) "<nil>") }}
+                    {{- $panic := $disc.healthyPanicThreshold }}
+                    {{- /* 0 is a valid threshold, so test for unset and empty rather than truthiness. */}}
+                    {{- if and (not $fallback) (not (kindIs "invalid" $panic)) (ne (toString $panic) "") }}
                     common_lb_config:
                       healthy_panic_threshold:
-                        value: {{ $disc.healthyPanicThreshold }}
+                        value: {{ $panic }}
                     {{- end }}
                     {{- else }}
                     connect_timeout: 86400s
@@ -751,7 +740,7 @@ router:
                         healthy_threshold: {{ $.Values.router.proxy.healthCheckHealthyThreshold }}
                         reuse_connection: true
                         grpc_health_check:
-                          service_name: {{ $.Values.router.proxy.healthCheckServiceName | default "envoy.service.ext_proc.v3.ExternalProcessor" | quote }}
+                          service_name: "envoy.service.ext_proc.v3.ExternalProcessor"
                         {{- if not $eppHealthPortCheck }}
               {{ include "llm-d-router.proxy.envoyExtProcTLSOptions" $ | indent 10 }}
                         {{- else if eq (include "llm-d-router.proxy.eppSecureServing" $) "true" }}

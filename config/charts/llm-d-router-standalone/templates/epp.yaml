@@ -1,25 +1,4 @@
-{{ include "llm-d-router.validations.epp" $ }}
-{{ include "llm-d-router.validations.standalone" . }}
-{{ include "llm-d-router.validations.coordinator" . }}
-{{ include "llm-d-epp.config" . }}
-{{ include "llm-d-epp.deployment" . }}
-{{ include "llm-d-epp.hpa" . }}
-{{ include "llm-d-epp.latency-predictor-deployment" . }}
-{{ include "llm-d-epp.latency-predictor-service" . }}
-{{ include "llm-d-epp.proxy-deployment" . }}
-{{ include "llm-d-epp.proxy-service" . }}
-{{ include "llm-d-epp.proxy-fallback-service" . }}
-{{ include "llm-d-epp.proxy-hpa" . }}
-{{ include "llm-d-router.coordinator" . }}
-{{ include "llm-d-epp.pod-disruption-budget" . }}
-{{ include "llm-d-epp.proxy-pod-disruption-budget" . }}
-{{ include "llm-d-router.gke" . }}
-{{ include "llm-d-epp.leader-election-rbac" . }}
-{{ include "llm-d-epp.sa-token-secret" . }}
-{{ include "llm-d-epp.service" . }}
-{{ include "llm-d-epp.service-monitor" . }}
-{{ include "llm-d-router.rbac" . }}
-{{ include "llm-d-router.inferencepool-resource" . }}
+{{ include "llm-d-router-standalone.epp" . }}
 {{- /*
 In-release profile routers: each router.coordinator.profileRouters entry with a router map renders one more
 EPP in this release, as a release named <release>-<profile> would: the release's router values with the
@@ -32,31 +11,9 @@ release's proxy.
 {{- $ctx := include "llm-d-router.coordinator.profileRouterContext" (dict "root" $ "entry" $r) | fromYaml }}
 {{- $sub := dict "Values" (dict "router" $ctx.router) "Release" (merge (dict "Name" $ctx.name) (deepCopy $.Release)) "Chart" $.Chart "Capabilities" $.Capabilities "Template" $.Template "Files" $.Files }}
 ---
-{{ include "llm-d-router.validations.epp" $sub }}
----
-{{ include "llm-d-router.validations.standalone" $sub }}
----
-{{ include "llm-d-epp.config" $sub }}
----
-{{ include "llm-d-epp.deployment" $sub }}
----
-{{ include "llm-d-epp.hpa" $sub }}
----
-{{ include "llm-d-epp.pod-disruption-budget" $sub }}
----
-{{ include "llm-d-epp.leader-election-rbac" $sub }}
----
-{{ include "llm-d-epp.sa-token-secret" $sub }}
----
-{{ include "llm-d-epp.service" $sub }}
----
-{{ include "llm-d-epp.service-monitor" $sub }}
----
-{{ include "llm-d-router.rbac" $sub }}
+{{ include "llm-d-router-standalone.epp" $sub }}
 ---
 {{ include "llm-d-router-standalone.rbac" $sub }}
----
-{{ include "llm-d-router.inferencepool-resource" $sub }}
 {{- end }}
 {{- end }}
 {{- end }}
