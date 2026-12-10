@@ -346,8 +346,9 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
 		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
 		if len(eligibleNonSticky) > 0 {
-			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
-			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky)
+			peerCached := p.peerCachedTokens(endpoints)
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky, peerCached)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky, peerCached)
 			if !stickyOk || !nonStickyOk {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
 					"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
@@ -498,11 +499,11 @@ func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.E
 }
 
 // bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.
-func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint) (float64, bool) {
+func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint, peerCached int64) (float64, bool) {
 	best := math.MaxFloat64
 	found := false
 	for _, ep := range endpoints {
-		if ttft, ok := p.endpointTTFT(ep); ok && ttft < best {
+		if ttft, ok := p.endpointTTFT(ep, peerCached); ok && ttft < best {
 			best = ttft
 			found = true
 		}
@@ -514,7 +515,11 @@ func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint) (float64, bool) {
 // latency predictor or estimated from in-flight load with peak prefill
 // throughput or the step profile. Endpoints missing the required attribute contribute no signal:
 // the function returns false and the endpoint is excluded from the bestTTFT calculation.
-func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
+//
+// peerCached is the longest confirmed cached prefix of the request on any
+// candidate endpoint, in tokens. The step profile's peerPull lets an endpoint
+// that holds less load the difference from that endpoint instead of computing it.
+func (p *Plugin) endpointTTFT(ep fwksched.Endpoint, peerCached int64) (float64, bool) {
 	if p.config.usesLatencyPredictor() {
 		if raw, ok := ep.Get(p.latencyPredictionInfoDataKey); ok {
 			info := raw.(*attrlatency.LatencyPredictionInfo)
@@ -540,8 +545,8 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	if p.config.usesPrefillSteps() {
 		steps := p.config.PrefillSteps
 		var cached, outsideGPU int64
-		if steps.RestoreMs > 0 || steps.ReadMicrosecondsPerToken > 0 {
-			cached, outsideGPU = p.cachedRequestTokens(ep)
+		if steps.RestoreMs > 0 || steps.ReadMicrosecondsPerToken > 0 || steps.PeerPull != nil {
+			cached, _, outsideGPU = p.cachedRequestTokens(ep)
 		}
 		var restoreMs float64
 		if outsideGPU > 0 {
@@ -549,7 +554,14 @@ func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 		}
 		// The queued requests are charged their wait instead of a request's share of a step.
 		pending := max(load.PendingRequests-queued, 0)
-		return steps.ttftMs(pending, uncachedTokens, cached, restoreMs) + queueWaitMs(load, queued), true
+		ttft := steps.ttftMs(pending, uncachedTokens, cached, restoreMs)
+		if pull := steps.PeerPull; pull != nil {
+			// The endpoint pulls only when that is faster than computing.
+			if pulled := min(peerCached-cached, uncachedTokens); pulled > 0 && pulled >= pull.MinTokens {
+				ttft = min(ttft, steps.ttftMs(pending, uncachedTokens-pulled, cached+pulled, restoreMs+pull.ms(pulled)))
+			}
+		}
+		return ttft + queueWaitMs(load, queued), true
 	}
 	tokens := float64(load.Tokens)
 	if queued > 0 && load.PendingRequests > 0 {
@@ -601,10 +613,10 @@ func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLo
 }
 
 // cachedRequestTokens returns the number of the request's prompt tokens the
-// endpoint holds in its cache, and how many of those it holds outside GPU
-// memory. Both are 0 when the endpoint has no prefix match info, and the
-// second is 0 when the producer supplies no tier data.
-func (p *Plugin) cachedRequestTokens(ep fwksched.Endpoint) (cached, outsideGPU int64) {
+// endpoint holds in its cache, how many of those the engine has confirmed, and
+// how many it holds outside GPU memory. All are 0 when the endpoint has no
+// prefix match info, and the last is 0 when the producer supplies no tier data.
+func (p *Plugin) cachedRequestTokens(ep fwksched.Endpoint) (cached, confirmed, outsideGPU int64) {
 	// The filter only reads the match info, so it skips the deep copy Get makes
 	// for every candidate endpoint.
 	type peeker interface {
@@ -620,18 +632,34 @@ func (p *Plugin) cachedRequestTokens(ep fwksched.Endpoint) (cached, outsideGPU i
 		raw, ok = ep.Get(p.prefixMatchDataKey)
 	}
 	if !ok {
-		return 0, 0
+		return 0, 0, 0
 	}
 	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok || info == nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	blockSize := int64(info.BlockSizeTokens())
 	cached = int64(info.CachedBlockCount()) * blockSize
+	confirmed = int64(info.ConfirmedCachedBlockCount()) * blockSize
 	if byTier := info.CachedBlocksByTier(); byTier != nil {
 		outsideGPU = max(int64(info.ConfirmedCachedBlockCount()-byTier[kvcache.GPUTier])*blockSize, 0)
 	}
-	return cached, outsideGPU
+	return cached, confirmed, outsideGPU
+}
+
+// peerCachedTokens returns the longest confirmed cached prefix of the request
+// on any of the endpoints, in tokens. It is 0 unless the step profile prices
+// peer pulls.
+func (p *Plugin) peerCachedTokens(endpoints []fwksched.Endpoint) int64 {
+	if !p.config.usesPrefillSteps() || p.config.PrefillSteps.PeerPull == nil {
+		return 0
+	}
+	var best int64
+	for _, ep := range endpoints {
+		_, confirmed, _ := p.cachedRequestTokens(ep)
+		best = max(best, confirmed)
+	}
+	return best
 }
 
 // uncachedRequestTokens returns the number of tokens from the current request

@@ -194,7 +194,7 @@ func TestEndpointTTFT_PrefillStepsMixedTierPrefix(t *testing.T) {
 		WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 40, "cpu": 90}))
 	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 10000})
 
-	ttft, ok := p.endpointTTFT(ep)
+	ttft, ok := p.endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, 500+1000+2*345+500, ttft, 1e-9)
 }
@@ -216,7 +216,7 @@ func TestEndpointTTFT_PrefillStepsSpeculativePrefix(t *testing.T) {
 		WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 40, attrprefix.SpeculativeTierKey: 50}))
 	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 10000})
 
-	ttft, ok := p.endpointTTFT(ep)
+	ttft, ok := p.endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, 500+2*345+500, ttft, 1e-9)
 }
@@ -230,7 +230,7 @@ func TestEndpointTTFT_PrefillStepsRestoresNothingWithoutTiers(t *testing.T) {
 	cfg.PrefillSteps = &steps
 	p := newTestPlugin(cfg)
 
-	ttft, ok := p.endpointTTFT(makeStepEndpoint("warm", 100, 0, 0))
+	ttft, ok := p.endpointTTFT(makeStepEndpoint("warm", 100, 0, 0), 0)
 	assert.True(t, ok)
 	assert.InDelta(t, 50+345+500, ttft, 1e-9)
 }
@@ -249,7 +249,7 @@ func TestEndpointTTFT_PrefillStepsWithoutPrefixMatchInfo(t *testing.T) {
 	ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{})
 	ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: 10000})
 
-	ttft, ok := p.endpointTTFT(ep)
+	ttft, ok := p.endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, 50+2*345+500, ttft, 1e-9)
 }
@@ -262,7 +262,7 @@ func TestEndpointTTFT_PrefillStepsChargesPendingRequests(t *testing.T) {
 	ep := makeStepEndpoint("warm", 100, 0, 0)
 	ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 20, PendingRequests: 2})
 
-	ttft, ok := p.endpointTTFT(ep)
+	ttft, ok := p.endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, 50+2*200+345+500, ttft, 1e-9)
 }
@@ -280,12 +280,12 @@ func TestEndpointTTFT_PrefillStepsAddsQueueWait(t *testing.T) {
 	cfg := stepsConfig()
 	cfg.TTFTEstimate = TTFTEstimateFull
 	cfg.MaxNumSeqs = 4
-	ttft, ok := newTestPlugin(cfg).endpointTTFT(ep)
+	ttft, ok := newTestPlugin(cfg).endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, base+4*200+3000, ttft, 1e-9)
 
 	cfg.TTFTEstimate = TTFTEstimateBackLog
-	ttft, ok = newTestPlugin(cfg).endpointTTFT(ep)
+	ttft, ok = newTestPlugin(cfg).endpointTTFT(ep, 0)
 	assert.True(t, ok)
 	assert.InDelta(t, base+10*200, ttft, 1e-9)
 }
@@ -316,7 +316,7 @@ func TestEndpointTTFT_PrefillStepsKVCacheFullQueueWait(t *testing.T) {
 				&attrconcurrency.InFlightLoad{Requests: tt.pending, PendingRequests: tt.pending, CompletionsPerSecond: 2})
 			ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{})
 
-			ttft, ok := p.endpointTTFT(ep)
+			ttft, ok := p.endpointTTFT(ep, 0)
 			assert.True(t, ok)
 			assert.InDelta(t, tt.want, ttft, 1e-9)
 		})
@@ -380,6 +380,53 @@ func TestFactory_PrefillStepsNeedsNoPeakThroughput(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// pullConfig is stepsConfig with peer pulls priced at 10 ms plus 1 us per
+// token, for prefixes of at least 4096 tokens.
+func pullConfig() Config {
+	cfg := stepsConfig()
+	steps := *testSteps
+	steps.PeerPull = &PeerPull{FixedMs: 10, MicrosecondsPerToken: 1, MinTokens: 4096}
+	cfg.PrefillSteps = &steps
+	return cfg
+}
+
+// An endpoint that holds none of the 10K-token prompt computes it in two
+// steps. When a peer holds 9K of it, the endpoint pulls those for 19 ms and
+// computes the last 1K in one step.
+func TestEndpointTTFT_PrefillStepsPullsPeerPrefix(t *testing.T) {
+	p := newTestPlugin(pullConfig())
+	cold := makeStepEndpoint("cold", 0, 0, 0)
+
+	ttft, ok := p.endpointTTFT(cold, 0)
+	assert.True(t, ok)
+	assert.InDelta(t, 50+2*345+500, ttft, 1e-9, "no peer holds the prefix")
+
+	ttft, ok = p.endpointTTFT(cold, 9000)
+	assert.True(t, ok)
+	assert.InDelta(t, 50+19+345+500, ttft, 1e-9)
+
+	ttft, ok = p.endpointTTFT(cold, 3000)
+	assert.True(t, ok)
+	assert.InDelta(t, 50+2*345+500, ttft, 1e-9, "a prefix under minTokens is computed")
+
+	ttft, ok = p.endpointTTFT(makeStepEndpoint("warm", 90, 0, 0), 9000)
+	assert.True(t, ok)
+	assert.InDelta(t, 50+345+500, ttft, 1e-9, "the endpoint that holds the prefix pulls nothing")
+}
+
+// Six pending requests cost the request 1.2 s on the warm endpoint, 2.1 s in
+// all. Computing the prompt on the idle endpoint takes 1.2 s, so the gate
+// holds. Pulling the prompt from the warm endpoint takes the idle one 0.9 s,
+// and the gate breaks.
+func TestFilter_PrefillStepsBreaksWhenIdleEndpointCanPull(t *testing.T) {
+	endpoints := []fwksched.Endpoint{
+		makeStepEndpoint("warm", 100, 6, 1200),
+		makeStepEndpoint("idle", 0, 0, 0),
+	}
+	assert.Len(t, newTestPlugin(stepsConfig()).Filter(context.Background(), nil, endpoints), 1)
+	assert.Len(t, newTestPlugin(pullConfig()).Filter(context.Background(), nil, endpoints), 2)
+}
+
 func TestFactory_InvalidPrefillSteps(t *testing.T) {
 	tests := []struct{ name, params, want string }{
 		{"profile missing", `{"ttftSource": "prefillSteps"}`, "prefillSteps must be set"},
@@ -392,6 +439,9 @@ func TestFactory_InvalidPrefillSteps(t *testing.T) {
 		{"negative read cost", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "readMicrosecondsPerToken": -1}}`, "readMicrosecondsPerToken must be >= 0"},
 		{"negative restore cost", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "restoreMs": -1}}`, "restoreMs must be >= 0"},
 		{"negative handoff", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "handoffMs": -1}}`, "handoffMs must be >= 0"},
+		{"negative pull time", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "peerPull": {"fixedMs": -1}}}`, "peerPull.fixedMs must be >= 0"},
+		{"negative pull token time", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "peerPull": {"microsecondsPerToken": -1}}}`, "peerPull.microsecondsPerToken must be >= 0"},
+		{"negative pull floor", `{"ttftSource": "prefillSteps", "prefillSteps": {"tokensPerStep": 8192, "requestsPerStep": 4, "stepMs": 345, "peerPull": {"minTokens": -1}}}`, "peerPull.minTokens must be >= 0"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

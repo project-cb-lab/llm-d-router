@@ -206,7 +206,7 @@ func TestEndpointTTFT_QueueWait(t *testing.T) {
 			if tc.deferred > 0 {
 				ep.Put(attrmetrics.DeferredQueueSizeDataKey, attrmetrics.ScalarMetricValue(tc.deferred))
 			}
-			ttft, ok := p.endpointTTFT(ep)
+			ttft, ok := p.endpointTTFT(ep, 0)
 			assert.True(t, ok)
 			assert.InDelta(t, tc.want, ttft, 1e-6)
 		})

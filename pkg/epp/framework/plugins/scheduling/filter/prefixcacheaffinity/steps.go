@@ -52,6 +52,26 @@ type PrefillSteps struct {
 	// HandoffMs is the time from the step that computed a request's last prompt
 	// token to its first response byte.
 	HandoffMs float64 `json:"handoffMs,omitempty"`
+	// PeerPull prices a cached prefix the engine loads from another engine in
+	// place of computing it. Unset, an engine computes every token it does not
+	// hold.
+	PeerPull *PeerPull `json:"peerPull,omitempty"`
+}
+
+// PeerPull is the cost of loading a cached prefix from another engine.
+type PeerPull struct {
+	// FixedMs is the time of a pull whatever its size.
+	FixedMs float64 `json:"fixedMs,omitempty"`
+	// MicrosecondsPerToken is the time per pulled token.
+	MicrosecondsPerToken float64 `json:"microsecondsPerToken,omitempty"`
+	// MinTokens is the smallest prefix an engine pulls. A shorter one is
+	// computed.
+	MinTokens int64 `json:"minTokens,omitempty"`
+}
+
+// ms is the time to pull tokens from a peer.
+func (p *PeerPull) ms(tokens int64) float64 {
+	return p.FixedMs + p.MicrosecondsPerToken*float64(tokens)/1000
 }
 
 func (s *PrefillSteps) validate() error {
@@ -78,6 +98,17 @@ func (s *PrefillSteps) validate() error {
 	}
 	if s.HandoffMs < 0 {
 		return fmt.Errorf("prefillSteps.handoffMs must be >= 0, got %f", s.HandoffMs)
+	}
+	if p := s.PeerPull; p != nil {
+		if p.FixedMs < 0 {
+			return fmt.Errorf("prefillSteps.peerPull.fixedMs must be >= 0, got %f", p.FixedMs)
+		}
+		if p.MicrosecondsPerToken < 0 {
+			return fmt.Errorf("prefillSteps.peerPull.microsecondsPerToken must be >= 0, got %f", p.MicrosecondsPerToken)
+		}
+		if p.MinTokens < 0 {
+			return fmt.Errorf("prefillSteps.peerPull.minTokens must be >= 0, got %d", p.MinTokens)
+		}
 	}
 	return nil
 }

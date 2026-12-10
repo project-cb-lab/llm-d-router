@@ -181,6 +181,7 @@ such an engine:
 | `readMicrosecondsPerToken` | `float64` | No | Time per prompt token, cached or not, to render and tokenize the prompt on the way to its first step |
 | `restoreMs` | `float64` | No | Time to bring a cached prefix from outside GPU memory back into it, paid once per request |
 | `handoffMs` | `float64` | No | Time from the step that computed a request's last prompt token to its first response byte |
+| `peerPull` | `object` | No | Cost of loading a cached prefix from another endpoint in place of computing it: `fixedMs` per pull, `microsecondsPerToken` per pulled token, and `minTokens`, the smallest prefix an engine pulls. Set it when the engines pull KV blocks from peers. An endpoint that holds less of the prompt than the candidate with the longest confirmed prefix is then estimated at the faster of computing the difference and pulling it |
 
 For each endpoint, with `requests` the requests on it that have not returned a first
 token (`InFlightLoad.PendingRequests`), less `queued` with `ttftEstimate: full`,
@@ -196,6 +197,12 @@ own     = ceil(tokens * min(requests + 1, requestsPerStep) / tokensPerStep)  if 
 TTFT_ms = readMicrosecondsPerToken * (cached + tokens) / 1000 + restore
           + requests * requestMs + own * stepMs + handoffMs
 ```
+
+With `peerPull` set, let `peer` be the longest confirmed cached prefix of the request on
+any candidate endpoint and `pulled = min(peer - cached, tokens)`. When `pulled` is at
+least `peerPull.minTokens`, the endpoint's estimate is the lower of the one above and the
+same formula with `tokens - pulled` computed tokens plus
+`peerPull.fixedMs + peerPull.microsecondsPerToken * pulled / 1000`.
 
 With `ttftEstimate: full`, the estimate also adds `queued / completionsPerSecond * 1000`,
 the queue wait described above. The queued requests are charged that wait in place of
