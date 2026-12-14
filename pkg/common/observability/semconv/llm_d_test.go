@@ -724,6 +724,32 @@ func TestLLMDSemanticConventions(t *testing.T) {
 			wantType: attribute.STRING,
 		},
 
+		// Coordinator cache-ledger step
+		{
+			name:     "LLMDCoordinatorCacheLedgerResult",
+			got:      LLMDCoordinatorCacheLedgerResult("answered"),
+			wantKey:  "llm_d.coordinator.cache_ledger.result",
+			wantType: attribute.STRING,
+		},
+		{
+			name:     "LLMDCoordinatorCacheLedgerReadTokens",
+			got:      LLMDCoordinatorCacheLedgerReadTokens(2192),
+			wantKey:  "llm_d.coordinator.cache_ledger.read_tokens",
+			wantType: attribute.INT64,
+		},
+		{
+			name:     "LLMDCoordinatorCacheLedgerWriteTokens",
+			got:      LLMDCoordinatorCacheLedgerWriteTokens(14),
+			wantKey:  "llm_d.coordinator.cache_ledger.write_tokens",
+			wantType: attribute.INT64,
+		},
+		{
+			name:     "LLMDCoordinatorCacheLedgerBreakpoints",
+			got:      LLMDCoordinatorCacheLedgerBreakpoints(2),
+			wantKey:  "llm_d.coordinator.cache_ledger.breakpoints",
+			wantType: attribute.INT64,
+		},
+
 		// OpenAI API
 		{
 			name:     "LLMDOpenAIAPI",
