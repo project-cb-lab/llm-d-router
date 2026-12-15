@@ -32,6 +32,7 @@ import (
 )
 
 type projectedGuard interface {
+	PaceProjected(int, fwksched.Endpoint) time.Time
 	ProjectedAdmissionProducer() string
 	EligibleForDispatch([]dl.Endpoint, []fwksched.Endpoint, float64) []fwksched.Endpoint
 }
@@ -43,6 +44,7 @@ type dispatchCharge interface {
 
 // Preparation runs outside the queue loop. Only the processor picks and charges.
 type projectedDispatch struct {
+	retryAt    time.Time
 	ctx        context.Context
 	d          *Director
 	req        *handlers.RequestContext
@@ -88,7 +90,7 @@ func (p *projectedDispatch) start() {
 func (p *projectedDispatch) TryDispatch(pool []dl.Endpoint, ceiling float64) (ready, blocked bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped || p.ctx.Err() != nil {
+	if p.stopped || p.ctx.Err() != nil || time.Now().Before(p.retryAt) {
 		return false, false
 	}
 	if p.prepared != nil {
@@ -145,6 +147,13 @@ func (p *projectedDispatch) TryDispatch(pool []dl.Endpoint, ceiling float64) (re
 			charge, ok := plugin.(dispatchCharge)
 			if !ok {
 				break
+			}
+			// A paced request stays on its original queue. Recheck the prefix
+			// after waiting. A cancelled attempt consumes only this window.
+			p.retryAt = p.guard.PaceProjected(request.Objectives.Priority, target)
+			if !p.retryAt.IsZero() {
+				p.waited = true
+				return false, false
 			}
 			p.charge = charge
 			scoped, violations := datalayer.ScopeRequest(log.FromContext(p.ctx), fwkrh.PreRequestExtensionPoint, plugin, request)

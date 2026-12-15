@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/labels"
@@ -73,6 +74,10 @@ var (
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
 type detector struct {
+	// A single queue processor owns the local pacing window.
+	burstRequests                int64
+	burstUntil                   time.Time
+	burstTokens                  int64
 	config                       config
 	typedName                    fwkplugin.TypedName
 	inFlightLoadDataKey          fwkplugin.DataKey
@@ -437,4 +442,28 @@ func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []f
 		}
 	}
 	return fits
+}
+
+// PaceProjected charges the selected placement against a short local
+// window. The first item can exceed one engine's ideal prefill budget.
+// This limits new work while peer counters travel. It cannot confirm delivery.
+func (d *detector) PaceProjected(priority int, target fwksched.Endpoint) time.Time {
+	b := d.config.burst
+	if b == nil || priority > b.ThroughPriority {
+		return time.Time{}
+	}
+	tokens := d.getIncomingTokens(target)
+	budget := d.config.maxTokenConcurrency
+	now := time.Now()
+	if !now.Before(d.burstUntil) {
+		d.burstUntil = now.Add(b.Interval.Duration)
+		d.burstTokens = 0
+		d.burstRequests = 0
+	}
+	if d.burstRequests >= d.config.maxConcurrency || (d.burstRequests > 0 && tokens > budget-d.burstTokens) {
+		return d.burstUntil
+	}
+	d.burstRequests++
+	d.burstTokens += tokens
+	return time.Time{}
 }

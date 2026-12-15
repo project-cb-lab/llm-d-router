@@ -26,12 +26,19 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+type projectedBurst struct {
+	ThroughPriority int             `json:"throughPriority"`
+	Interval        metav1.Duration `json:"interval"`
+}
+
 // apiConfig represents the external configuration schema for the concurrency detector.
 // It dictates how the plugin calculates pool-level saturation (to trigger backpressure) and
 // endpoint-level limits (to filter out overloaded candidates during routing).
 //
 // It is designed to be deserialized from JSON via the plugin's raw parameters.
 type apiConfig struct {
+	ProjectedBurst *projectedBurst `json:"projectedBurst,omitempty"`
+
 	// ProjectedAdmission checks the selected request against its band ceiling before dispatch.
 	ProjectedAdmission bool `json:"projectedAdmission,omitempty"`
 
@@ -140,6 +147,7 @@ const (
 
 // config is the internal, fully-validated configuration used by the detector.
 type config struct {
+	burst                    *projectedBurst
 	projectedAdmission       bool
 	maxConcurrency           int64
 	headroom                 float64
@@ -187,6 +195,7 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	}
 
 	return &config{
+		burst:                    safeCfg.ProjectedBurst,
 		projectedAdmission:       safeCfg.ProjectedAdmission,
 		maxConcurrency:           *safeCfg.MaxConcurrency,
 		headroom:                 *safeCfg.Headroom,
@@ -221,6 +230,9 @@ func applyDefaults(cfg *apiConfig) {
 // It aggregates all validation failures.
 func validateConfig(cfg *apiConfig) error {
 	var errs []error
+	if b := cfg.ProjectedBurst; b != nil && (!cfg.ProjectedAdmission || b.Interval.Duration <= 0) {
+		errs = append(errs, errors.New("projectedBurst requires projected admission and a positive interval"))
+	}
 	if cfg.ProjectedAdmission && cfg.InFlightLoadProducerName == "" {
 		errs = append(errs, errors.New("projectedAdmission requires inFlightLoadProducerName"))
 	}

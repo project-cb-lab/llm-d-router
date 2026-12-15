@@ -520,3 +520,43 @@ func TestProjectedInvalidPreparation(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectedBurstLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, warm string
+		limit      int
+	}{
+		{"uncached_tokens", "", 1},
+		{"request_slots", "e0", 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				h := newAdmissionHarness(ctx, t, `"projectedAdmission":true,"projectedBurst":{"throughPriority":40,"interval":"100ms"},`, nil)
+				batch := make(chan admissionResult, tc.limit+1)
+				for i := range cap(batch) {
+					h.submit(ctx, 40, "batch", strconv.Itoa(i), tc.warm, batch)
+				}
+				synctest.Wait()
+				close(h.prefix.gate)
+				<-time.After(80 * time.Millisecond)
+				synctest.Wait()
+				require.Len(t, batch, tc.limit)
+
+				interactive := make(chan admissionResult, 1)
+				h.submit(ctx, 60, "interactive", "probe", "e9", interactive)
+				<-time.After(5 * time.Millisecond)
+				synctest.Wait()
+				require.Len(t, interactive, 1)
+				require.NoError(t, (<-interactive).err)
+				require.Len(t, batch, tc.limit)
+				advanceQueue()
+				require.Len(t, batch, cap(batch))
+				for range cap(batch) {
+					require.NoError(t, (<-batch).err)
+				}
+			})
+		})
+	}
+}
