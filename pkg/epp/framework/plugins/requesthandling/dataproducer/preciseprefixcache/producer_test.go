@@ -1572,6 +1572,24 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 	assert.Equal(t, 1, built, "New builds the pool's adapter from the registry")
 }
 
+func TestNewWindowIndexDefaultsToPrefixIndexSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(cancel)
+
+	idxCfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	idxCfg.KVBlockIndexConfig.InMemoryConfig.Size = 1000
+	kvEventsCfg := kvevents.DefaultConfig()
+	kvEventsCfg.IndexSlidingWindowGroups = true
+
+	p, err := New(ctx, "window-index", PluginConfig{
+		IndexerConfig:  idxCfg,
+		KVEventsConfig: kvEventsCfg,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idxCfg.KVBlockIndexConfig.InMemoryConfig, p.kvEventsConfig.WindowIndexConfig)
+}
+
 type fakeSubscriberManager struct {
 	ids             []string
 	sourceEndpoints []string
@@ -1756,4 +1774,21 @@ func TestProduce_RankEndpointsWithoutPodDiscoveryUseAddressAndPort(t *testing.T)
 	p.sharedEvents = &kvevents.Pool{}
 	require.NoError(t, p.Produce(ctx, req, rankEndpoints()))
 	assert.Equal(t, sets.New("10.0.0.1:8000/rank-0", "10.0.0.1:8000/rank-1"), gotFilter)
+}
+
+func TestWindowMatchConfig(t *testing.T) {
+	cfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	events := kvevents.DefaultConfig()
+	events.IndexSlidingWindowGroups = true
+	config := PluginConfig{IndexerConfig: cfg, KVEventsConfig: events, RequiredKVCacheGroups: 26}
+	_, err = New(t.Context(), "undersized", config)
+	require.Error(t, err)
+	cfg.KVBlockIndexConfig.InMemoryConfig.PodCacheSize = 1024
+	events.WindowIndexConfig = nil
+	_, err = New(t.Context(), "hybrid", config)
+	require.NoError(t, err)
+	config.SpeculativeIndexing = true
+	_, err = New(t.Context(), "speculative", config)
+	require.Error(t, err)
 }
