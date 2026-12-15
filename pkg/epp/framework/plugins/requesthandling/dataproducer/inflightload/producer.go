@@ -946,3 +946,6 @@ func (t *concurrencyTracker) delete(endpointID string) {
 	defer t.mu.Unlock()
 	delete(t.counts, endpointID)
 }
+
+// CancelDispatch rolls back the early PreRequest charge if delivery fails.
+func (p *InFlightLoadProducer) CancelDispatch(id string) { p.PluginState.Delete(id) }

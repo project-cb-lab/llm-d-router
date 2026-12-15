@@ -236,3 +236,11 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	}
 	return released
 }
+
+// SoleDetector reports the sole child for single-guard dispatch policies.
+func (d *detector) SoleDetector() string {
+	if len(d.children) != 1 {
+		return ""
+	}
+	return d.children[0].TypedName().Name
+}

@@ -70,6 +70,10 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
 type Processor struct {
+	// A blocked flow gets a bounded opportunity to accumulate capacity.
+	protected    *FlowItem
+	protectUntil time.Time
+
 	poolName             string
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
@@ -393,6 +397,11 @@ func (p *Processor) enqueue(item *FlowItem) {
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
+	// Speculate only at the front of a shallow backlog. Deep queues prepare
+	// on demand so tokenized bodies do not grow with the entire waiting set.
+	if item.check != nil && !regime.empty && flowQueue.Len() <= 8 && stats.Global.Len < 32 {
+		item.check.Prepare()
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -573,6 +582,9 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		Ceilings:   ceilings,
 	}, order)
 
+	if p.protected != nil && (p.protected.FinalState() != nil || !dispatchCycleStart.Before(p.protectUntil)) {
+		p.protected = nil
+	}
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
@@ -594,6 +606,26 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		}
 		if item == nil {
 			continue
+		}
+
+		// The queue owns the check and charge. Keeping the item here preserves
+		// its flow key, age, byte accounting and cancellation path on a miss.
+		if pending, ok := item.(*FlowItem); ok && pending.check != nil && pending.FinalState() == nil {
+			if p.protected != nil && p.protected != pending && priority <= p.protected.OriginalRequest().FlowKey().Priority {
+				return false
+			}
+			ready, blocked := pending.check.TryDispatch(pool, ceilings[i])
+			if !ready {
+				if blocked && p.protected == nil && dispatchCycleStart.Sub(pending.enqueueTime) >= time.Second && !dispatchCycleStart.Before(pending.nextProtection) {
+					p.protected = pending
+					p.protectUntil = dispatchCycleStart.Add(250 * time.Millisecond)
+					pending.nextProtection = p.protectUntil.Add(time.Second)
+				}
+				if p.protected == pending {
+					return false
+				}
+				continue
+			}
 		}
 
 		// --- Dispatch ---
@@ -741,7 +773,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 	}
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
-	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	reserved := removedItem.check == nil && tracksReservations && reservationTracker.ReserveDispatch(req.ID())
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {

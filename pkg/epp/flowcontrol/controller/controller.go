@@ -346,7 +346,7 @@ func (fc *FlowController) EnqueueAndWait(
 		err = fmt.Errorf("%w: %w", types.ErrRejected, err)
 	}
 
-	if finalOutcome == types.QueueOutcomeDispatched && fc.dispatching != nil {
+	if finalOutcome == types.QueueOutcomeDispatched && fc.dispatching != nil && contracts.DispatchCheckFrom(ctx) == nil {
 		fc.dispatching.Add(req.ID(), flowKey.Priority)
 	}
 	if finalOutcome != types.QueueOutcomeDispatched {

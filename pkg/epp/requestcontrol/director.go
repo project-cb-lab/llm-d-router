@@ -388,8 +388,28 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
-	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+	var result *fwksched.SchedulingResult
+	var plan *projectedDispatch
+	if guard := d.requestControlPlugins.projection; guard != nil {
+		plan = newProjectedDispatch(ctx, d, reqCtx, guard)
+		defer func() {
+			if err != nil {
+				plan.rollback()
+			}
+		}()
+	}
+	admissionCtx := ctx
+	if plan != nil {
+		admissionCtx = contracts.WithDispatchCheck(ctx, plan)
+	}
+	err = d.admissionController.Admit(admissionCtx, reqCtx, priority)
+	if plan != nil {
+		plan.finish()
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
 		return reqCtx, err
 	}
 	// IsRecording guards keep the tracing-disabled path allocation-free.
@@ -399,7 +419,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	reservationPending := false
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
-	if hasReservationReleaser {
+	if hasReservationReleaser && plan == nil {
 		reservationPending = true
 		defer func() {
 			if reservationPending {
@@ -408,76 +428,32 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}()
 	}
 
-	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
-	if len(endpointCandidates) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "failed to find endpoint candidates for serving the request",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	var endpoints []fwksched.Endpoint
+	if plan != nil {
+		result, err = plan.result, plan.err
+		if err == nil && plan.charge == nil {
+			err = errcommon.Error{Code: errcommon.Internal, Msg: "queue did not commit projected admission"}
+		}
+		untypedDenier = plan.denier
+	} else {
+		endpoints, err = d.prepareCandidates(ctx, reqCtx)
+		if err == nil {
+			err = d.admitCandidates(ctx, reqCtx, endpoints, &untypedDenier)
 		}
 	}
-
-	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
-	// A producer whose RequestHandling run fails leaves its keys missing for the
-	// Scheduling phase too, so producers requiring them are skipped there.
-	missingKeys := map[string]struct{}{}
-	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare request handling data")
-	}
-	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if len(snapshotOfCandidatePods) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "screeners eliminated all endpoint candidates",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
-		}
-	}
-	// Prepare per request data by running DataProducer plugins.
-	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare per request data")
-	}
-
-	// A producer timeout can detach the scheduling headers. Keep forwarding
-	// pointed at the map that PreRequest will update.
-	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
-
-	// Run admit request plugins
-	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
-		// Preserve a typed errcommon.Error from the denying Admitter so the
-		// status code it chose (e.g. ResourceExhausted for a shed) and its
-		// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
-		// An untyped denial keeps collapsing to Internal, as before, so the
-		// span names the Admitter to tell it apart from an internal error.
-		var e errcommon.Error
-		if errors.As(denyReason, &e) {
-			return reqCtx, e
-		}
-		untypedDenier = denier.Type
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
+	if err != nil {
+		return reqCtx, err
 	}
 	admitting = false
 	if span.IsRecording() {
 		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
 	}
-
-	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if err != nil {
-		// Preserve typed errcommon.Error from the scheduler so its status code
-		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
-		// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
-		// errors fall through to ResourceExhausted, the legacy "no endpoint"
-		// status.
-		var e errcommon.Error
-		if errors.As(err, &e) {
-			return reqCtx, e
+	if plan == nil {
+		result, err = d.scheduleCandidates(ctx, reqCtx, endpoints)
+		if err != nil {
+			return reqCtx, err
 		}
-		return reqCtx, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: fmt.Errorf("failed to find target endpoint: %w", err).Error()}
 	}
-
 	reqCtx.SchedulingRequest.SchedulingResult = result
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
@@ -499,6 +475,88 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		return reqCtx, err
 	}
 	return reqCtx, nil
+}
+
+func (d *Director) prepareCandidates(ctx context.Context, reqCtx *handlers.RequestContext) ([]fwksched.Endpoint, error) {
+	logger := log.FromContext(ctx)
+	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
+	if len(endpointCandidates) == 0 {
+		return nil, errcommon.Error{
+			Code:    errcommon.ServiceUnavailable,
+			Msg:     "failed to find endpoint candidates for serving the request",
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+		}
+	}
+
+	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
+	// A producer whose RequestHandling run fails leaves its keys missing for the
+	// Scheduling phase too, so producers requiring them are skipped there.
+	missingKeys := map[string]struct{}{}
+	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		logger.Error(err, "failed to prepare request handling data")
+		if d.requestControlPlugins.projection != nil {
+			return nil, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "failed to prepare projected request"}
+		}
+	}
+	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	if len(snapshotOfCandidatePods) == 0 {
+		return nil, errcommon.Error{
+			Code:    errcommon.ServiceUnavailable,
+			Msg:     "screeners eliminated all endpoint candidates",
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+		}
+	}
+	// Prepare per request data by running DataProducer plugins.
+	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		logger.Error(err, "failed to prepare per request data")
+		if d.requestControlPlugins.projection != nil {
+			return nil, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "failed to prepare projected cost"}
+		}
+	}
+
+	// A producer timeout can detach the scheduling headers. Keep forwarding
+	// pointed at the map that PreRequest will update.
+	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+
+	return snapshotOfCandidatePods, nil
+}
+
+func (d *Director) admitCandidates(ctx context.Context, reqCtx *handlers.RequestContext, snapshotOfCandidatePods []fwksched.Endpoint, untypedDenier *string) error {
+	// Run admit request plugins
+	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
+		// Preserve a typed errcommon.Error from the denying Admitter so the
+		// status code it chose (e.g. ResourceExhausted for a shed) and its
+		// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
+		// An untyped denial keeps collapsing to Internal, as before, so the
+		// span names the Admitter to tell it apart from an internal error.
+		var e errcommon.Error
+		if errors.As(denyReason, &e) {
+			return e
+		}
+		*untypedDenier = denier.Type
+		return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
+	}
+	return nil
+}
+
+func (d *Director) scheduleCandidates(ctx context.Context, reqCtx *handlers.RequestContext, snapshotOfCandidatePods []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
+	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	if err != nil {
+		// Preserve typed errcommon.Error from the scheduler so its status code
+		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
+		// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
+		// errors fall through to ResourceExhausted, the legacy "no endpoint"
+		// status.
+		var e errcommon.Error
+		if errors.As(err, &e) {
+			return nil, e
+		}
+		return nil, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: fmt.Errorf("failed to find target endpoint: %w", err).Error()}
+	}
+
+	return result, nil
 }
 
 // sanitizeClientFields removes request fields that only a trusted caller may
@@ -1141,6 +1199,9 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 	var errs []error
 	for _, plugin := range d.requestControlPlugins.preRequestPlugins {
 		name := plugin.TypedName()
+		if g := d.requestControlPlugins.projection; g != nil && g.ProjectedAdmissionProducer() == name.Name {
+			continue
+		}
 		if debugEnabled {
 			loggerDebug.Info("Running PreRequest plugin", "plugin", name)
 		}

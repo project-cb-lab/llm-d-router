@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -53,11 +54,15 @@ type FinalState struct {
 //   - finalState (atomic.Pointer): Safely publishes the outcome.
 //   - handle (atomic.Pointer): Safely publishes the queue admission status.
 type FlowItem struct {
+	// Accessed only by the dispatch loop.
+	nextProtection time.Time
+
 	// --- Immutable fields during a single lifecycle ---
 
 	enqueueTime     time.Time
 	effectiveTTL    time.Duration
 	originalRequest flowcontrol.FlowControlRequest
+	check           contracts.DispatchCheck
 	logger          logr.Logger
 	// clock measures the queue duration at finalization.
 	clock clock.PassiveClock
@@ -90,7 +95,7 @@ type FlowItem struct {
 
 var _ flowcontrol.QueueItemAccessor = &FlowItem{}
 
-// NewItem allocates and initializes a new FlowItem for a request lifecycle. Only the trace span is kept from ctx.
+// NewItem allocates and initializes a new FlowItem for a request lifecycle. It retains the trace span and optional dispatch check.
 // A nil clk defaults to the real clock.
 func NewItem(
 	ctx context.Context,
@@ -107,6 +112,7 @@ func NewItem(
 		enqueueTime:     enqueueTime,
 		effectiveTTL:    effectiveTTL,
 		originalRequest: req,
+		check:           contracts.DispatchCheckFrom(ctx),
 		logger:          logger,
 		clock:           clk,
 		span:            trace.SpanFromContext(ctx),

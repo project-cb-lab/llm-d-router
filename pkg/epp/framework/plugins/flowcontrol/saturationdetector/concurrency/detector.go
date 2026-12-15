@@ -259,13 +259,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
-	pendingDispatches := d.pendingDispatches.Load()
-	if peers := d.peers.Load(); peers != nil {
-		if dispatching, ok := peers.DispatchingRequests(); ok {
-			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
-		}
-	}
+	pendingDispatches := d.pendingRequests(reqCapacity)
 
 	switch d.config.mode {
 	case modeTokens:
@@ -369,4 +363,78 @@ func (d *detector) admits(load *attrconcurrency.InFlightLoad, incomingTokens, re
 	default:
 		return load.Requests < reqLimit
 	}
+}
+
+func (d *detector) pendingRequests(reqCapacity int64) int64 {
+	pendingDispatches := d.pendingDispatches.Load()
+	if peers := d.peers.Load(); peers != nil {
+		if dispatching, ok := peers.DispatchingRequests(); ok {
+			// Any count at or above capacity saturates the pool, so the bound changes no decision.
+			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+		}
+	}
+	return pendingDispatches
+}
+
+// ProjectedAdmissionProducer names the producer whose charge is committed at dispatch.
+func (d *detector) ProjectedAdmissionProducer() string {
+	if !d.config.projectedAdmission {
+		return ""
+	}
+	return d.config.inFlightLoadProducerName
+}
+
+// EligibleForDispatch applies the strict guard and the projected hybrid ceiling
+// to each possible placement. For uniform capacity the mean of the maxima
+// dominates both aggregate ratios. Peer dispatches also consume request slots.
+func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []fwksched.Endpoint, ceiling float64) []fwksched.Endpoint {
+	reqCap, tokCap := d.config.maxConcurrency, d.config.maxTokenConcurrency
+	pressure := func(req, tok int64) float64 { return max(ratio(req, reqCap), ratio(tok, tokCap)) }
+	var sum float64
+	requests := int64(1)
+	// The snapshot identity also rejects a prepared target that was replaced
+	// while its request waited.
+	loads := make(map[*datalayer.EndpointMetadata]attrconcurrency.InFlightLoad, len(pool))
+	for _, e := range pool {
+		if e == nil || e.GetMetadata() == nil {
+			continue
+		}
+		meta := e.GetMetadata()
+		raw, _ := e.GetAttributes().Get(d.inFlightLoadDataKey)
+		load, ok := raw.(*attrconcurrency.InFlightLoad)
+		if !ok || load == nil {
+			return nil
+		}
+		loads[meta] = *load
+		sum += pressure(load.Requests, load.Tokens)
+		requests += load.Requests
+	}
+	capacity := int64(len(loads)) * reqCap
+	requests += d.pendingRequests(capacity)
+	if ratio(requests, capacity) > ceiling {
+		return nil
+	}
+	reqLimit := int64(float64(reqCap) * (1 + d.config.headroom))
+	tokLimit := int64(float64(tokCap) * (1 + d.config.headroom))
+	var fits []fwksched.Endpoint
+	for _, ep := range candidates {
+		load, ok := loads[ep.GetMetadata()]
+		if !ok {
+			continue
+		}
+		raw, _ := ep.Get(d.uncachedRequestTokensDataKey)
+		estimate, ok := raw.(*attrconcurrency.UncachedRequestTokens)
+		if !ok || estimate == nil || estimate.Tokens < 0 {
+			continue
+		}
+		incoming := estimate.Tokens
+		if !d.admits(&load, incoming, reqLimit, tokLimit) {
+			continue
+		}
+		projected := sum - pressure(load.Requests, load.Tokens) + pressure(load.Requests+1, load.Tokens+incoming)
+		if projected <= ceiling*float64(len(loads)) {
+			fits = append(fits, ep)
+		}
+	}
+	return fits
 }
