@@ -9,6 +9,11 @@ When a row's PR is in the release this branch sits on, the next branch drops it.
 | Commit | Upstream | Used by |
 | --- | --- | --- |
 | fix(screener): serve a forwarded revision the local Pod view does not cover yet | #4918, merged to main after v1.1.0 | P/D routers with `disaggregatedset-rollout-screener` revision gating on the decode EPP (GLM 5.3, DeepSeek V4.1 Flash): decode-EPP 503s at each engine rollout (#4917) |
+| Exclude the last prompt token from prefix credit | [#4525](https://github.com/llm-d/llm-d-router/pull/4525) | vLLM must compute the last token for logits, even on an exact repeat. |
+| Index sliding-window groups separately | [#3875](https://github.com/llm-d/llm-d-router/pull/3875) | Inkling can evict a sliding-window block while the full-attention prefix remains cached. |
+| Check each cache group at the reuse boundary | [#5355](https://github.com/llm-d/llm-d-router/pull/5355) | Inkling can reuse a prefix only if every required group has the history it needs. |
+| Use the full prompt length for draft windows | [#5428](https://github.com/llm-d/llm-d-router/pull/5428) | A partial block can supply enough draft history to make an Inkling prefix reusable. |
+| Account for peer pulls in prefill load | [#5375](https://github.com/llm-d/llm-d-router/pull/5375) | GLM and DeepSeek prefill workers pay the transfer cost for pulled tokens and compute only the remaining suffix. |
 
 Dropped from `releases/cb-2026.12.01`: the `filter` label on `llm_d_epp_prefix_gpu_miss_tokens_total`, proposed upstream
 as llm-d/llm-d-router#5244. Without it the GLM wide-EP panel shows one "removed by a filter" line instead of one per filter.
