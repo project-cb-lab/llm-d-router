@@ -364,9 +364,6 @@ func TestNewRefreshInterval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &clock{t: time.Unix(1000, 0)}
 			table := New(Config{StateKey: "test", Replica: 'a', IdleTTL: time.Minute, MaxSessions: 1024, Timeout: time.Second, RefreshInterval: tc.interval, Now: c.now})
-			if got := table.Spec().StateTTL; got != 3*tc.want {
-				t.Fatalf("StateTTL = %s, want three intervals of %s", got, tc.want)
-			}
 			syncer := &recordingSyncer{LocalSyncer: local.NewLocalSyncer("l", "a")}
 			_ = table.Publish(context.Background(), syncer)
 			c.advance(tc.want - time.Nanosecond)

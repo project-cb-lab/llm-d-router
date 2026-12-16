@@ -34,7 +34,6 @@ import (
 type wire struct {
 	mu       sync.Mutex
 	stateKey fwkdl.StateKey
-	stateTTL time.Duration
 	sent     map[string]Shard
 }
 
@@ -52,7 +51,7 @@ func (w *wire) record(spec fwkdl.CrossReplicaSpec, id string) error {
 	if w.sent == nil {
 		w.sent = map[string]Shard{}
 	}
-	w.stateKey, w.stateTTL, w.sent[id] = spec.StateKey, spec.StateTTL, shard
+	w.stateKey, w.sent[id] = spec.StateKey, shard
 	return nil
 }
 
@@ -133,8 +132,8 @@ func TestPublishSendsTheTableToAnotherTable(t *testing.T) {
 			if err := a.Publish(ctx, syncer); err != nil {
 				t.Fatal(err)
 			}
-			if w.stateKey != "test" || w.stateTTL != 3*time.Second {
-				t.Fatalf("sent under %q with state TTL %s, want %q and 3s", w.stateKey, w.stateTTL, "test")
+			if w.stateKey != "test" {
+				t.Fatalf("sent under %q, want %q", w.stateKey, "test")
 			}
 			got := &receiver{LocalSyncer: local.NewLocalSyncer("l", "b"), wire: &w}
 			for key, want := range map[uint64]string{7: "v1", 9: "v2"} {

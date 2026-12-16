@@ -249,14 +249,11 @@ func New(cfg Config) *Table {
 // Spec returns what the table publishes.
 // Read returns an empty shard for an unknown ID, never nil, so a syncer can
 // take the value type from any ID.
-// StateTTL asks a syncer that honors it to keep a shard through two missed
-// refreshes.
 func (t *Table) Spec() fwkdl.CrossReplicaSpec {
 	return fwkdl.CrossReplicaSpec{
 		StateKey:  t.cfg.StateKey,
 		Read:      t.read,
 		Aggregate: t.aggregate,
-		StateTTL:  3 * t.cfg.RefreshInterval,
 	}
 }
 
