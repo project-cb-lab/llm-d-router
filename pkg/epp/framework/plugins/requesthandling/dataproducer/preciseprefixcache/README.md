@@ -75,6 +75,44 @@ so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. The EPP `--tracing` flag gates tracing as a whole, so this
 field has no effect while that is off.
 
+Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
+sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
+group's events report its window size. Their stores and removals go to a
+separate in-memory window index, keyed by group.
+It defaults to `false`, and sliding-window stores are then skipped. With it on,
+a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
+since the prefix index resolves such a block to only its last canonical block.
+`kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
+`podCacheSize`, as in `inMemoryConfig`); it defaults to
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
+
+For a hybrid vLLM pool, set `requiredKVCacheGroups` to the total number of
+full-attention and sliding-window groups per endpoint. Leave it at zero to
+keep prefix scoring independent of the window index. A positive value requires
+`kvEventsConfig.indexSlidingWindowGroups: true`, local subscriptions, in-memory
+indexes and `speculativeIndexing: false`. Size each index's `podCacheSize`
+for the groups, endpoints and tiers that can share a key. Each group on
+each tier uses one entry per endpoint.
+
+The matcher credits a GPU prefix only up to a boundary where every full
+group holds the prefix and every window group holds its trailing blocks.
+It credits a contiguous CPU suffix from that boundary when the CPU has
+all the required blocks. The score uses the configured GPU and CPU weights.
+An incomplete group inventory receives zero credit. Use contiguous group
+IDs starting at zero and full-attention blocks of `blockSizeTokens`.
+Smaller window blocks must divide that size and cover the required
+history in one block. This mode excludes speculative hits and other tiers.
+
+Set `draftWindowGroup` only when the engine cache plan identifies a DFlash
+or DSpark sliding-window group. Use its zero-based group ID. The drafter
+needs the last `window size - 1` tokens before generation. The uncached
+suffix supplies part or all of that history, including the last prompt token
+and any partial block. Without this setting, every window must be present
+at the prefix boundary.
+
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
 to warm a pod's index from its current cache state. This is experimental: it
@@ -131,6 +169,16 @@ correlate.
 
 Salt isolation is enforced by the engine regardless; the above affects only
 routing accuracy for salted requests.
+
+A prompt that ends on a block boundary is matched without its last block:
+vLLM caps a prefix hit at `prompt_len - 1` tokens because it computes the last
+prompt token's logits, so it never serves that block from cache. SGLang caps the
+match at `prompt_len - 1` raw tokens before taking the bigram view, so with
+bigram keys (EAGLE) the last key is also left out whenever `prompt_len - 1` is a
+whole number of blocks. The prediction matches the engine when the router and
+engine block sizes are equal; with a smaller router block size the engine's
+coarser block granularity still shows up as a gap, which retrieval spans handle
+(see [#2899](https://github.com/llm-d/llm-d-router/pull/2899)).
 
 ### Cache tiers
 

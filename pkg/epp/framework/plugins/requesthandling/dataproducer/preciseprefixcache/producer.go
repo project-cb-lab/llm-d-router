@@ -62,6 +62,10 @@ type PluginConfig struct {
 	TokenProcessorConfig *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
 	IndexerConfig        *kvcache.Config               `json:"indexerConfig"`
 	KVEventsConfig       *kvevents.Config              `json:"kvEventsConfig"`
+	// RequiredKVCacheGroups enables window-aware matching once every group is known.
+	RequiredKVCacheGroups int `json:"requiredKVCacheGroups,omitempty"`
+	// DraftWindowGroup is a verified DSpark or DFlash sliding-window group ID.
+	DraftWindowGroup *int `json:"draftWindowGroup,omitempty"`
 	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
 	// same-prefix request matches them without waiting for engine
@@ -213,6 +217,30 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	return p, nil
 }
 
+func (c PluginConfig) validateWindowMatch() error {
+	if c.RequiredKVCacheGroups < 2 || !c.KVEventsConfig.IndexSlidingWindowGroups || c.SpeculativeIndexing || c.KVEventsSourceRef != "" {
+		return errors.New("requiredKVCacheGroups requires at least two groups, local indexSlidingWindowGroups and speculativeIndexing disabled")
+	}
+	if c.IndexerConfig == nil || c.IndexerConfig.KVBlockIndexConfig == nil || c.IndexerConfig.KVBlockIndexConfig.InMemoryConfig == nil {
+		return errors.New("requiredKVCacheGroups requires an in-memory prefix index")
+	}
+	prefix := c.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+	window := c.KVEventsConfig.WindowIndexConfig
+	if window == nil {
+		window = prefix
+	}
+	for _, index := range []*kvblock.InMemoryIndexConfig{prefix, window} {
+		size := index.PodCacheSize
+		if size <= 0 {
+			size = kvblock.DefaultInMemoryIndexConfig().PodCacheSize
+		}
+		if size < c.RequiredKVCacheGroups {
+			return fmt.Errorf("podCacheSize %d is below requiredKVCacheGroups %d", size, c.RequiredKVCacheGroups)
+		}
+	}
+	return nil
+}
+
 // New constructs a precise-prefix-cache-producer. The instance name becomes
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
 // consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
@@ -228,6 +256,11 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		config.KVEventsConfig = kvevents.DefaultConfig()
 	}
 
+	if config.RequiredKVCacheGroups != 0 || config.DraftWindowGroup != nil {
+		if err := config.validateWindowMatch(); err != nil {
+			return nil, err
+		}
+	}
 	var podSelector labels.Selector
 	if kc := config.KVEventsConfig; kc.DiscoverPods && kc.PodDiscoveryConfig != nil && kc.PodDiscoveryConfig.PodLabelSelector != "" {
 		sel, err := labels.Parse(kc.PodDiscoveryConfig.PodLabelSelector)
@@ -256,6 +289,11 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
 	} else {
+		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+			config.IndexerConfig.KVBlockIndexConfig != nil {
+			kc.WindowIndexConfig = config.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+		}
+
 		adapter, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
@@ -263,6 +301,16 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		pool, err := kvevents.NewPool(config.KVEventsConfig, indexer.KVBlockIndex(), tokenProcessor, adapter)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
+		}
+		if config.RequiredKVCacheGroups > 0 {
+			if err := indexer.SetWindowIndex(pool.WindowIndex(), pool.WindowLayout, config.RequiredKVCacheGroups); err != nil {
+				return nil, err
+			}
+		}
+		if config.DraftWindowGroup != nil {
+			if err := indexer.SetDraftWindowGroup(*config.DraftWindowGroup); err != nil {
+				return nil, err
+			}
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
 		pool.Start(ctx)
@@ -445,7 +493,7 @@ func (p *Producer) Produce(ctx context.Context,
 	keysByFormat := make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(groups))
 	var results []endpointResult
 	for format, group := range groups {
-		perPromptKeys, perPromptMMContent, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+		perPromptKeys, perPromptMMContent, perPromptBounds, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -455,7 +503,7 @@ func (p *Producer) Produce(ctx context.Context,
 		}
 		keysByFormat[format] = perPromptKeys
 		groupResults, err := p.matchEndpointBlockKeys(ctx, span, request, group,
-			perPromptKeys, perPromptMMContent, format)
+			perPromptKeys, perPromptMMContent, perPromptBounds, format)
 		if err != nil {
 			return err
 		}
@@ -513,7 +561,7 @@ func (p *Producer) Produce(ctx context.Context,
 func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	format kvblock.CacheFormat,
+	perPromptBounds []promptBounds, format kvblock.CacheFormat,
 ) ([]endpointResult, error) {
 	blockSizeTokens := format.BlockSize
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
@@ -531,12 +579,18 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	mmTracked := false
 	totalBlocks := 0
 	for i, blockKeys := range perPromptKeys {
-		promptMatches, err := p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys, endpointSet)
-		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
-			return nil, fmt.Errorf("failed to match block keys: %w", err)
-		}
+		// Match only the blocks the engine can serve; the total still counts
+		// every block of the prompt.
 		totalBlocks += len(blockKeys)
+		promptMatches := map[string]kvcache.PodMatch{}
+		if servable := blockKeys[:perPromptBounds[i].servable]; len(servable) > 0 {
+			var err error
+			promptMatches, err = p.kvCacheIndexer.MatchPromptBlockKeys(ctx, servable, endpointSet, perPromptBounds[i].tokens)
+			if err != nil {
+				span.SetStatus(codes.Error, err.Error())
+				return nil, fmt.Errorf("failed to match block keys: %w", err)
+			}
+		}
 		if mm := perPromptMMContent[i]; mm != nil {
 			mmTracked = true
 			if mmMatches == nil {

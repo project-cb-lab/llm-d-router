@@ -49,7 +49,8 @@ func NewDefaultConfig() (*Config, error) {
 
 // Indexer is a concrete implementation of the KVCacheIndex interface.
 type Indexer struct {
-	config *Config
+	windows *windowMatcher
+	config  *Config
 
 	tokenProcessor kvblock.TokenProcessor // turns tokens to kv block keys
 	kvBlockIndex   kvblock.Index          // looks up pods for block keys
@@ -214,7 +215,7 @@ func (k *Indexer) ScoreTokens(
 	}
 	traceLogger.Info("found tokens", "tokens", tokens, "block-keys", blockKeys)
 
-	matches, err := k.MatchBlockKeys(ctx, blockKeys, sets.New(podIdentifiers...))
+	matches, err := k.MatchPromptBlockKeys(ctx, blockKeys, sets.New(podIdentifiers...), len(tokens))
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, fmt.Errorf("failed to match block keys: %w", err)
