@@ -107,9 +107,10 @@ history in one block. This mode excludes speculative hits and other tiers.
 
 Set `draftWindowGroup` only when the engine cache plan identifies a DFlash
 or DSpark sliding-window group. Use its zero-based group ID. The drafter
-reads its window at the end of the prompt, so each complete block in the
-uncached suffix reduces the history it needs from cache. Without this
-setting, every window must be present at the prefix boundary.
+needs the last `window size - 1` tokens before generation. The uncached
+suffix supplies part or all of that history, including the last prompt token
+and any partial block. Without this setting, every window must be present
+at the prefix boundary.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
@@ -167,6 +168,16 @@ correlate.
 
 Salt isolation is enforced by the engine regardless; the above affects only
 routing accuracy for salted requests.
+
+A prompt that ends on a block boundary is matched without its last block:
+vLLM caps a prefix hit at `prompt_len - 1` tokens because it computes the last
+prompt token's logits, so it never serves that block from cache. SGLang caps the
+match at `prompt_len - 1` raw tokens before taking the bigram view, so with
+bigram keys (EAGLE) the last key is also left out whenever `prompt_len - 1` is a
+whole number of blocks. The prediction matches the engine when the router and
+engine block sizes are equal; with a smaller router block size the engine's
+coarser block granularity still shows up as a gap, which retrieval spans handle
+(see [#2899](https://github.com/llm-d/llm-d-router/pull/2899)).
 
 ### Cache tiers
 
