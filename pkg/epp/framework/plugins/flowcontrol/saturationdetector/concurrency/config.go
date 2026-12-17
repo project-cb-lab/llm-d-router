@@ -26,12 +26,23 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// A partition has a fixed identity even while another replica is unreachable.
+type admissionPartition struct {
+	Slot     uint32 `json:"slot"`
+	Replicas uint32 `json:"replicas"`
+}
+
 // apiConfig represents the external configuration schema for the concurrency detector.
 // It dictates how the plugin calculates pool-level saturation (to trigger backpressure) and
 // endpoint-level limits (to filter out overloaded candidates during routing).
 //
 // It is designed to be deserialized from JSON via the plugin's raw parameters.
 type apiConfig struct {
+	// ProjectedAdmission checks the selected request against its band ceiling before dispatch.
+	ProjectedAdmission bool `json:"projectedAdmission,omitempty"`
+
+	AdmissionPartition *admissionPartition `json:"admissionPartition,omitempty"`
+
 	// MaxConcurrency defines the request-based saturation threshold for an endpoint.
 	//
 	// This limit serves as the "ideal" request capacity for a single endpoint. The plugin aggregates
@@ -137,6 +148,8 @@ const (
 
 // config is the internal, fully-validated configuration used by the detector.
 type config struct {
+	projectedAdmission       bool
+	partition                admissionPartition
 	maxConcurrency           int64
 	headroom                 float64
 	mode                     concurrencyMode
@@ -183,6 +196,8 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	}
 
 	return &config{
+		partition:                ptr.Deref(safeCfg.AdmissionPartition, admissionPartition{}),
+		projectedAdmission:       safeCfg.ProjectedAdmission,
 		maxConcurrency:           *safeCfg.MaxConcurrency,
 		headroom:                 *safeCfg.Headroom,
 		mode:                     *safeCfg.ConcurrencyMode,
@@ -216,6 +231,20 @@ func applyDefaults(cfg *apiConfig) {
 // It aggregates all validation failures.
 func validateConfig(cfg *apiConfig) error {
 	var errs []error
+	if part := cfg.AdmissionPartition; part != nil {
+		if !cfg.ProjectedAdmission || part.Replicas < 2 || part.Slot < 1 || part.Slot > part.Replicas {
+			errs = append(errs, errors.New("admissionPartition requires projectedAdmission and a unique slot from 1 through replicas (at least 2)"))
+		}
+		if *cfg.MaxConcurrency < int64(part.Replicas) || burstLimit(*cfg.MaxTokenConcurrency, *cfg.Headroom) < *cfg.MaxTokenConcurrency {
+			errs = append(errs, errors.New("admissionPartition requires a request slot per replica and valid token headroom"))
+		}
+	}
+	if cfg.ProjectedAdmission && cfg.InFlightLoadProducerName == "" {
+		errs = append(errs, errors.New("projectedAdmission requires inFlightLoadProducerName"))
+	}
+	if cfg.ProjectedAdmission && (*cfg.ConcurrencyMode != modeHybrid || len(cfg.EndpointOverrides) > 0) {
+		errs = append(errs, errors.New("projectedAdmission requires uniform hybrid capacity"))
+	}
 
 	if cfg.MaxConcurrency != nil && *cfg.MaxConcurrency <= 0 {
 		errs = append(errs, fmt.Errorf("maxConcurrency must be strictly positive, got %d", *cfg.MaxConcurrency))

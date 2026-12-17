@@ -25,6 +25,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -45,6 +47,29 @@ const (
 	ConcurrencyDetectorType = "concurrency-detector"
 )
 
+// ConfigParser orders partitioned admission after its local load producer.
+func ConfigParser(params *json.Decoder, _ fwkplugin.Handle) (any, error) {
+	var cfg apiConfig
+	if params != nil {
+		if err := params.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal concurrency detector config: %w", err)
+		}
+	}
+	var refs struct {
+		Producer string `pluginRef:""`
+	}
+	if cfg.AdmissionPartition != nil {
+		refs.Producer = cfg.InFlightLoadProducerName
+	}
+	return refs, nil
+}
+
+type localLoad interface {
+	fwkplugin.Plugin
+	GetTokens(string) int64
+	GetRequests(string) int64
+}
+
 // ConcurrencyDetectorFactory instantiates the detector plugin using the provided JSON parameters.
 func ConcurrencyDetectorFactory(
 	name string,
@@ -61,7 +86,14 @@ func ConcurrencyDetectorFactory(
 	if err != nil {
 		return nil, err
 	}
-	return newDetector(name, *cfg, log.FromContext(handle.Context())), nil
+	d := newDetector(name, *cfg, log.FromContext(handle.Context()))
+	if cfg.partition.Replicas != 0 {
+		d.local, err = fwkplugin.PluginByType[localLoad](handle, cfg.inFlightLoadProducerName)
+		if err != nil {
+			return nil, fmt.Errorf("admissionPartition requires local in-flight counters: %w", err)
+		}
+	}
+	return d, nil
 }
 
 var (
@@ -73,6 +105,7 @@ var (
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
 type detector struct {
+	local                        localLoad
 	config                       config
 	typedName                    fwkplugin.TypedName
 	inFlightLoadDataKey          fwkplugin.DataKey
@@ -199,6 +232,13 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	return true
 }
 
+// ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
+// reservations, and hybrid mode evaluates token and per-endpoint ratios that reservations do not
+// update.
+func (d *detector) ReservationsBoundSaturation() bool {
+	return d.config.mode == modeRequests
+}
+
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.
 func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 	if val, ok := m.Get(d.uncachedRequestTokensDataKey); ok {
@@ -263,14 +303,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
-	pendingDispatches := d.pendingDispatches.Load()
-	if peers := d.peers.Load(); peers != nil {
-		if dispatching, ok := peers.DispatchingRequests(); ok {
-			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
-		}
-	}
-
+	pendingDispatches := d.pendingRequests(reqCapacity)
 	switch d.config.mode {
 	case modeHybrid:
 		if endpointCount == 0 {
@@ -330,8 +363,8 @@ func (d *detector) Filter(
 			continue
 		}
 		reqCap, tokCap := d.capacityFor(e.GetMetadata())
-		reqLimit := int64(float64(reqCap) * (1.0 + d.config.headroom))
-		tokLimit := int64(float64(tokCap) * (1.0 + d.config.headroom))
+		reqLimit := burstLimit(reqCap, d.config.headroom)
+		tokLimit := burstLimit(tokCap, d.config.headroom)
 		load := d.getLoad(e)
 		var incomingTokens int64
 		if countIncoming {
@@ -358,6 +391,18 @@ func (d *detector) FailsOpen() bool {
 	return !d.config.failClosed
 }
 
+// burstLimit returns capacity * (1 + headroom) rounded down. float64 stores a headroom such as 0.15
+// slightly low, so 100 * 1.15 evaluates to 114.99999999999999. The float64 error of the product is
+// below 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
+// integer, and any larger fraction is rounded down.
+func burstLimit(capacity int64, headroom float64) int64 {
+	limit := float64(capacity) * (1.0 + headroom)
+	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
+		return int64(rounded)
+	}
+	return int64(limit)
+}
+
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.
 // An endpoint must be below each limit, and its token load plus the request's tokens must fit within
 // the token limit unless the endpoint has no in-flight tokens.
@@ -371,4 +416,191 @@ func (d *detector) admits(load *attrconcurrency.InFlightLoad, incomingTokens, re
 	default:
 		return load.Requests < reqLimit
 	}
+}
+
+func (d *detector) pendingRequests(reqCapacity int64) int64 {
+	pendingDispatches := d.pendingDispatches.Load()
+	if peers := d.peers.Load(); peers != nil {
+		if dispatching, ok := peers.DispatchingRequests(); ok {
+			// Any count at or above capacity saturates the pool, so the bound changes no decision.
+			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+		}
+	}
+
+	return pendingDispatches
+}
+
+// ProjectedAdmissionProducer names the producer that estimates per-endpoint costs.
+func (d *detector) ProjectedAdmissionProducer() string {
+	if !d.config.projectedAdmission {
+		return ""
+	}
+	return d.config.inFlightLoadProducerName
+}
+
+// The picker can choose any eligible endpoint until it publishes a single target.
+// Keep only the estimates, so the reservation never retains a request or its snapshots.
+type dispatchCost map[datalayer.ID]int64
+
+func (d *detector) SetDispatchCost(requestID string, candidates []fwksched.Endpoint) {
+	value, ok := d.dispatchReservations.Load(requestID)
+	if !ok {
+		return
+	}
+	cost := make(dispatchCost, len(candidates))
+	for _, ep := range candidates {
+		id := ep.GetMetadata().ID
+		if previous, ok := value.(*dispatchCost); ok {
+			// A picker may return a scoped endpoint. Use the estimate checked at dispatch.
+			tokens, found := (*previous)[id]
+			if !found {
+				return
+			}
+			cost[id] = tokens
+		} else {
+			cost[id] = d.getIncomingTokens(ep)
+		}
+	}
+	// Never restore an entry released by cancellation.
+	d.dispatchReservations.CompareAndSwap(requestID, value, &cost)
+}
+
+type pendingLoad struct {
+	placed, possible attrconcurrency.InFlightLoad
+}
+
+// Read reservations before live load. If PreRequest publishes during the scan,
+// the two may briefly overlap, but a release cannot hide the charge from both.
+func (d *detector) pendingCosts() (map[datalayer.ID]pendingLoad, float64) {
+	var loads map[datalayer.ID]pendingLoad
+	var pressure float64
+	d.dispatchReservations.Range(func(_, value any) bool {
+		cost, ok := value.(*dispatchCost)
+		if !ok {
+			return true
+		}
+		if loads == nil {
+			loads = make(map[datalayer.ID]pendingLoad)
+		}
+		var largest int64
+		for id, tokens := range *cost {
+			load := loads[id]
+			if len(*cost) == 1 {
+				load.placed.Requests++
+				load.placed.Tokens += tokens
+			} else {
+				load.possible.Requests++
+				load.possible.Tokens += tokens
+				largest = max(largest, tokens)
+			}
+			loads[id] = load
+		}
+		// An undecided request can consume headroom on any candidate, but only
+		// one placement contributes to the pool. Bound its largest hybrid increment.
+		if len(*cost) > 1 {
+			pressure += max(ratio(1, d.config.maxConcurrency), ratio(largest, d.config.maxTokenConcurrency))
+		}
+		return true
+	})
+	return loads, pressure
+}
+
+// EligibleForDispatch applies the strict guard and the projected hybrid ceiling
+// to each possible placement. For uniform capacity the mean of the maxima
+// dominates both aggregate ratios. Peer dispatches also consume request slots.
+func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []fwksched.Endpoint, ceiling float64) []fwksched.Endpoint {
+	pending, sum := d.pendingCosts()
+	fits := d.eligible(pool, candidates, ceiling, pending, sum, nil)
+	if d.local == nil || len(fits) == 0 {
+		return fits
+	}
+	// The global check respects visible peer work. The local check bounds the
+	// sum of all replicas even if none of their updates have arrived.
+	return d.eligible(pool, fits, ceiling/float64(d.config.partition.Replicas), pending, sum, d.local)
+}
+
+func (d *detector) eligible(pool []datalayer.Endpoint, candidates []fwksched.Endpoint, ceiling float64, pending map[datalayer.ID]pendingLoad, sum float64, local localLoad) []fwksched.Endpoint {
+	reqCap, tokCap := d.config.maxConcurrency, d.config.maxTokenConcurrency
+	pressure := func(req, tok int64) float64 { return max(ratio(req, reqCap), ratio(tok, tokCap)) }
+	requests := int64(1) + d.pendingDispatches.Load()
+	if local == nil {
+		requests = 1 + d.pendingRequests(int64(len(pool))*reqCap)
+	}
+	// The snapshot identity also rejects a prepared target that was replaced
+	// while its request waited.
+	loads := make(map[*datalayer.EndpointMetadata]attrconcurrency.InFlightLoad, len(pool))
+	for _, e := range pool {
+		if e == nil || e.GetMetadata() == nil {
+			continue
+		}
+		meta := e.GetMetadata()
+		placed := pending[meta.ID].placed
+		if local != nil {
+			id := meta.ID.String()
+			n := local.GetRequests(id)
+			requests += n
+			placed.Requests += n
+			placed.Tokens += local.GetTokens(id)
+		} else {
+			raw, _ := e.GetAttributes().Get(d.inFlightLoadDataKey)
+			load, ok := raw.(*attrconcurrency.InFlightLoad)
+			if !ok || load == nil {
+				return nil
+			}
+			requests += load.Requests
+			placed.Requests += load.Requests
+			placed.Tokens += load.Tokens
+		}
+		loads[meta] = placed
+		sum += pressure(placed.Requests, placed.Tokens)
+	}
+	capacity := int64(len(loads)) * reqCap
+	if ratio(requests, capacity) > ceiling {
+		return nil
+	}
+	reqLimit := burstLimit(reqCap, d.config.headroom)
+	tokLimit := burstLimit(tokCap, d.config.headroom)
+	var fits []fwksched.Endpoint
+	for _, ep := range candidates {
+		load, ok := loads[ep.GetMetadata()]
+		if !ok {
+			continue
+		}
+		raw, _ := ep.Get(d.uncachedRequestTokensDataKey)
+		estimate, ok := raw.(*attrconcurrency.UncachedRequestTokens)
+		if !ok || estimate == nil || estimate.Tokens < 0 {
+			continue
+		}
+		incoming := estimate.Tokens
+		worst := pending[ep.GetMetadata().ID].possible
+		worst.Requests += load.Requests
+		worst.Tokens += load.Tokens
+		if local != nil {
+			part := d.config.partition
+			limit := part.tokenLimit(ep.GetMetadata().ID, tokCap, tokLimit)
+			if worst.Requests >= reqLimit/int64(part.Replicas) || incoming > limit-worst.Tokens {
+				continue
+			}
+		} else if !d.admits(&worst, incoming, reqLimit, tokLimit) {
+			continue
+		}
+		projected := sum - pressure(load.Requests, load.Tokens) + pressure(load.Requests+1, load.Tokens+incoming)
+		if projected <= ceiling*float64(len(loads)) {
+			fits = append(fits, ep)
+		}
+	}
+	return fits
+}
+
+// Assign the base capacity to one replica so long cold requests can fit.
+// Split burst headroom across all replicas for smaller cache misses. Membership
+// changes on other endpoints must never move the owner of an active endpoint.
+func (p admissionPartition) tokenLimit(id datalayer.ID, capacity, limit int64) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id.String()))
+	share := (limit - capacity) / int64(p.Replicas)
+	if h.Sum64()%uint64(p.Replicas) == uint64(p.Slot-1) {
+		share += capacity
+	}
+	return share
 }

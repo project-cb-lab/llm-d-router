@@ -400,6 +400,11 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 	queued = true
+	// Limit concurrent speculative preparation across the pool.
+	const maxPreparedRequests = 8
+	if item.check != nil && !regime.empty && stats.Global.Len < maxPreparedRequests {
+		item.check.Prepare()
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -603,6 +608,11 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			continue
 		}
 
+		// Keep the original queue position and deadline while the request cannot fit.
+		if pending, ok := item.(*FlowItem); ok && pending.check != nil && pending.FinalState() == nil && !pending.check.TryDispatch(pool, ceilings[i]) {
+			continue
+		}
+
 		// --- Dispatch ---
 		req := item.OriginalRequest()
 		dispatched, err := p.dispatchItem(item)
@@ -750,6 +760,9 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
 	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	if reserved && removedItem.check != nil {
+		removedItem.check.Reserved(req.ID())
+	}
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {

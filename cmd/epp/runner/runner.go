@@ -901,7 +901,8 @@ func (r *Runner) registerInTreePlugins() {
 
 	// register saturation detector plugins
 	// Beta
-	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityBeta, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityBeta,
+		concurrency.ConcurrencyDetectorFactory, concurrency.ConfigParser)
 	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityBeta, utilization.UtilizationDetectorFactory)
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityBeta,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)

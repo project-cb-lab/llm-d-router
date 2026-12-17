@@ -54,6 +54,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
 	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
@@ -1853,7 +1854,8 @@ func registerTestPlugins(t *testing.T) {
 	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityStable,
 		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
 
-	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable,
+		concurrency.ConcurrencyDetectorFactory, concurrency.ConfigParser)
 	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityStable,
 		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
 
@@ -2236,4 +2238,60 @@ func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, writer.String(), "DEPRECATION")
 	})
+}
+
+func TestProjectedAdmissionConfig(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.RegisterWithPluginDependencies(inflightload.InFlightLoadProducerType, fwkplugin.StabilityStable,
+		inflightload.InFlightLoadProducerFactory, inflightload.ConfigParser)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	const configText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: load
+  type: inflight-load-producer
+- name: guard
+  type: concurrency-detector
+  parameters:
+    projectedAdmission: true
+    inFlightLoadProducerName: load
+    concurrencyMode: hybrid
+    maxConcurrency: 16
+    maxTokenConcurrency: 1000000
+- name: pick
+  type: test-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: guard
+  - pluginRef: pick
+featureGates:
+- flowControl
+flowControl:
+  saturationDetector:
+    pluginRef: guard
+`
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"enabled", "", "", ""},
+		{"partitioned", "projectedAdmission: true", "projectedAdmission: true\n    admissionPartition: {slot: 1, replicas: 2}", ""},
+		{"missing_slot", "projectedAdmission: true", "projectedAdmission: true\n    admissionPartition: {replicas: 2}", "admissionPartition requires"},
+		{"slot_out_of_range", "projectedAdmission: true", "projectedAdmission: true\n    admissionPartition: {slot: 3, replicas: 2}", "admissionPartition requires"},
+		{"missing_projection", "projectedAdmission: true", "admissionPartition: {slot: 1, replicas: 2}", "admissionPartition requires"},
+		{"disabled_gate", "- flowControl", "- flowControl=false", "projected admission requires flowControl"},
+		{"wrong_mode", "concurrencyMode: hybrid", "concurrencyMode: requests", "requires uniform hybrid capacity"},
+		{"wrong_producer", "inFlightLoadProducerName: load", "inFlightLoadProducerName: pick", "requires an explicit inflight-load-producer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			raw, _, err := LoadRawConfig([]byte(strings.Replace(configText, tc.from, tc.to, 1)), logger)
+			require.NoError(t, err)
+			_, err = InstantiateAndConfigure(raw, testutils.NewTestHandle(t.Context()), logger)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
