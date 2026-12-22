@@ -14,6 +14,7 @@ When a row's PR is in the release this branch sits on, the next branch drops it.
 | Check each cache group at the reuse boundary | [#5355](https://github.com/llm-d/llm-d-router/pull/5355) | Inkling can reuse a prefix only if every required group has the history it needs. |
 | Use the full prompt length for draft windows | [#5428](https://github.com/llm-d/llm-d-router/pull/5428) | A partial block can supply enough draft history to make an Inkling prefix reusable. |
 | Account for peer pulls in prefill load | [#5375](https://github.com/llm-d/llm-d-router/pull/5375) | GLM and DeepSeek prefill workers pay the transfer cost for pulled tokens and compute only the remaining suffix. |
+| feat(screener): cache-first revision choice and overflow on several roles | none (proof of concept, branch `poc/cache-first-revision` only) | Rollout tests: keep cached sessions on their revision (`prefixCache.order: cacheFirst`, `minLeadTokens`, `fallback: leastLoaded`) and let the prefill EPP check decode room (`overflow.guards`). |
 
 Dropped from `releases/cb-2026.12.01`: the `filter` label on `llm_d_epp_prefix_gpu_miss_tokens_total`, proposed upstream
 as llm-d/llm-d-router#5244. Without it the GLM wide-EP panel shows one "removed by a filter" line instead of one per filter.
