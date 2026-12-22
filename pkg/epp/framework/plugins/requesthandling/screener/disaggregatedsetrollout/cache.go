@@ -67,7 +67,8 @@ func (c *Screener) cacheRevision(ctx context.Context, request *fwksched.Inferenc
 
 // matchedBlocks returns the most matched blocks on any in-scope endpoint of
 // each covered revision, prefill and decode alike, and whether any such
-// endpoint carried PrefixCacheMatchInfo.
+// endpoint carried PrefixCacheMatchInfo. With minLeadTokens set the counts
+// are in tokens.
 func (c *Screener) matchedBlocks(endpoints []fwksched.Endpoint, shares map[string]float64) (map[string]int, bool) {
 	matched := make(map[string]int, len(shares))
 	found := false
@@ -92,7 +93,11 @@ func (c *Screener) matchedBlocks(endpoints []fwksched.Endpoint, shares map[strin
 			continue
 		}
 		found = true
-		matched[revision] = max(matched[revision], info.MatchBlocks())
+		blocks := info.MatchBlocks()
+		if c.prefixCache.MinLeadTokens > 0 {
+			blocks *= max(info.BlockSizeTokens(), 1)
+		}
+		matched[revision] = max(matched[revision], blocks)
 	}
 	return matched, found
 }
@@ -111,7 +116,11 @@ func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[
 			runnerUpBlocks = blocks
 		}
 	}
-	if bestBlocks-runnerUpBlocks < c.prefixCache.MinLeadBlocks {
+	minLead := c.prefixCache.MinLeadBlocks
+	if c.prefixCache.MinLeadTokens > 0 {
+		minLead = c.prefixCache.MinLeadTokens
+	}
+	if bestBlocks-runnerUpBlocks < minLead {
 		return "", cacheNoLead
 	}
 	// Without the budget, a prefix shared by many sessions (such as a system

@@ -400,6 +400,26 @@ filter then rejects the request with HTTP 429 although capacity exists.
 - `llm_d_epp_disaggregatedset_revision_overflow_total`
   counts overflows by source and target revision, once per decision.
 
+### Several Guards
+
+`overflow.guards` adds more roles that must have room. A revision has room only
+when every guard, `guardPluginName`'s included, admits an endpoint of its role
+there. In P/D the prefill EPP chooses the revision and decode must follow it,
+so listing the decode guard on the prefill EPP keeps requests off a revision
+whose decode is full instead of failing them closed at the decode EPP:
+
+```yaml
+          overflow:
+            guardPluginName: prefill-concurrency-guard
+            guards:
+            - role: decode
+              guardPluginName: decode-concurrency
+```
+
+The decode guard on the prefill EPP must see decode load, for example through
+a `CrossReplicaSyncer` shared with the decode EPP. `guards` may also be used
+without `guardPluginName`.
+
 ## Revision Affinity
 
 With the default random draw, consecutive turns of one session land on the old
@@ -586,6 +606,44 @@ schedulingProfiles:
   `llm_d_epp_disaggregatedset_revision_cache_affinity_total`
   means match info does not reach the Screener, for example because the
   producer fails or times out.
+
+### Cache-First Order
+
+By default the cache step runs only for requests with no affinity key. With
+`order: cacheFirst` it runs before the key, so during a rollout a session whose
+prefix is cached on one revision stays there, and only sessions with no cache
+lead are spread by the key:
+
+```yaml
+      affinity:
+        mode: prefix
+        prefixCache:
+          producerName: prefill-prefix-producer
+          order: cacheFirst
+          minLeadTokens: 8192
+          shareSlack: 1
+          fallback: share        # or leastLoaded
+```
+
+- `minLeadTokens` counts the lead in tokens instead of blocks, so one value
+  means the same prompt length for any block size. Set it above the shared
+  system prompts, so a prompt cached only on the old revision does not keep
+  every new session there.
+- `shareSlack: 1` turns the share budget off: a cached session stays on its
+  revision however much traffic that revision takes. A lower value keeps
+  each revision near its share and moves the cached sessions above it.
+- `fallback: share` (the default) places a request with no lead by its key,
+  or a random draw, by share. Overflow, when configured, then moves a request
+  whose revision has no room, cached or not. Without overflow a cached
+  request stays on a full revision.
+- `fallback: leastLoaded` keeps a cached request on its revision while every
+  overflow guard has room there; otherwise, and for every request with no
+  lead, it picks the revision whose guards report the lowest saturation,
+  preferring revisions with room. Revisions within 1e-9 of each other, such as
+  idle ones, split by key and share. It requires overflow guards that are
+  saturation detectors, such as `concurrency-detector`.
+- Selection sources: `cache` for a cache lead, `load` for a leastLoaded pick,
+  else `prefix`, `session` or `random` as before.
 
 ## DisaggregatedSet Slice Affinity
 

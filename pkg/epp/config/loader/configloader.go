@@ -328,6 +328,15 @@ func findPluginDependencies(params any) []string {
 			}
 			if (value.Kind() == reflect.Pointer && field.Type.Elem().Kind() != reflect.String) || value.Kind() == reflect.Struct {
 				dependencies = append(dependencies, findPluginDependencies(value.Interface())...)
+			} else if value.Kind() == reflect.Slice && (field.Type.Elem().Kind() == reflect.Struct ||
+				(field.Type.Elem().Kind() == reflect.Pointer && field.Type.Elem().Elem().Kind() == reflect.Struct)) {
+				for idx := range value.Len() {
+					element := value.Index(idx)
+					if element.Kind() == reflect.Pointer && element.IsNil() {
+						continue
+					}
+					dependencies = append(dependencies, findPluginDependencies(element.Interface())...)
+				}
 			} else {
 				_, ok := field.Tag.Lookup("pluginRef")
 				if ok {

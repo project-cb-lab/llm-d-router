@@ -81,7 +81,31 @@ type RevisionOverflow struct {
 	Role string `json:"role,omitempty"`
 	// GuardPluginName names the fail-closed scheduling filter that decides
 	// room, typically the concurrency-detector of Role's profile.
+	GuardPluginName string `json:"guardPluginName,omitempty" pluginRef:""`
+	// Guards lists further roles that must have room. A revision has room
+	// only when every guard, GuardPluginName's included, admits an endpoint
+	// of its role there. Listing the decode guard lets the prefill EPP, whose
+	// choice decode must follow, avoid a revision whose decode is full.
+	Guards []RevisionOverflowGuard `json:"guards,omitempty"`
+}
+
+// RevisionOverflowGuard is one role and the fail-closed filter that decides
+// whether that role has room in a revision.
+type RevisionOverflowGuard struct {
+	Role            string `json:"role"`
 	GuardPluginName string `json:"guardPluginName" pluginRef:""`
+}
+
+// guards returns every configured guard, GuardPluginName's first.
+func (o *RevisionOverflow) guards() []RevisionOverflowGuard {
+	if o == nil {
+		return nil
+	}
+	guards := make([]RevisionOverflowGuard, 0, len(o.Guards)+1)
+	if o.GuardPluginName != "" {
+		guards = append(guards, RevisionOverflowGuard{Role: o.Role, GuardPluginName: o.GuardPluginName})
+	}
+	return append(guards, o.Guards...)
 }
 
 // DefaultOverflowRole is the role checked for room by default.
@@ -109,11 +133,44 @@ type RevisionPrefixCache struct {
 	// MinLeadBlocks is how many more matched blocks the best revision must
 	// hold than every other covered revision. Defaults to 2.
 	MinLeadBlocks int `json:"minLeadBlocks,omitempty"`
+	// MinLeadTokens, when set, replaces MinLeadBlocks with a lead counted in
+	// tokens, so one value means the same prompt length whatever the
+	// producer's block size.
+	MinLeadTokens int `json:"minLeadTokens,omitempty"`
 	// ShareSlack is how far a revision's recent fraction of selections may
 	// run above its share before the cache step stops choosing it. Defaults
-	// to 0.1.
+	// to 0.1. 1 turns the budget off.
 	ShareSlack *float64 `json:"shareSlack,omitempty"`
+	// Order is keyFirst (the default: the cache step runs only for requests
+	// with no affinity key) or cacheFirst (the cache step runs before the
+	// affinity key, so a session whose prefix is cached on one revision stays
+	// there, and the key spreads the rest).
+	Order CacheOrder `json:"order,omitempty"`
+	// Fallback is how a cacheFirst request with no cache lead, or whose cached
+	// revision has no room, picks a revision: share (the default: the
+	// affinity key or a random draw by share, then overflow) or leastLoaded
+	// (the revision the overflow guards report least saturated, preferring
+	// revisions with room). leastLoaded requires overflow guards that are
+	// saturation detectors.
+	Fallback CacheFallback `json:"fallback,omitempty"`
 }
+
+// CacheOrder places the prefix cache step relative to the affinity key.
+type CacheOrder string
+
+const (
+	CacheOrderKeyFirst   CacheOrder = "keyFirst"
+	CacheOrderCacheFirst CacheOrder = "cacheFirst"
+)
+
+// CacheFallback selects how a cacheFirst request without a usable cache lead
+// is placed.
+type CacheFallback string
+
+const (
+	CacheFallbackShare       CacheFallback = "share"
+	CacheFallbackLeastLoaded CacheFallback = "leastLoaded"
+)
 
 // Prefix cache affinity defaults.
 const (
@@ -247,14 +304,24 @@ func (c *Config) Validate() error {
 		if !c.RevisionGating.Active() {
 			return fmt.Errorf("revisionGating.overflow requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
 		}
-		if overflow.GuardPluginName == "" {
+		if overflow.GuardPluginName == "" && len(overflow.Guards) == 0 {
 			return errors.New("revisionGating.overflow.guardPluginName is required")
 		}
-		if overflow.Role == "" {
-			overflow.Role = DefaultOverflowRole
+		if overflow.GuardPluginName != "" {
+			if overflow.Role == "" {
+				overflow.Role = DefaultOverflowRole
+			}
+			if !slices.Contains(c.RevisionGating.RequiredRoles, overflow.Role) {
+				return fmt.Errorf("revisionGating.overflow.role %q must be one of revisionGating.requiredRoles", overflow.Role)
+			}
 		}
-		if !slices.Contains(c.RevisionGating.RequiredRoles, overflow.Role) {
-			return fmt.Errorf("revisionGating.overflow.role %q must be one of revisionGating.requiredRoles", overflow.Role)
+		for i, guard := range overflow.Guards {
+			if guard.GuardPluginName == "" {
+				return fmt.Errorf("revisionGating.overflow.guards[%d].guardPluginName is required", i)
+			}
+			if !slices.Contains(c.RevisionGating.RequiredRoles, guard.Role) {
+				return fmt.Errorf("revisionGating.overflow.guards[%d].role %q must be one of revisionGating.requiredRoles", i, guard.Role)
+			}
 		}
 	}
 
@@ -294,8 +361,33 @@ func (g *RevisionGating) validatePrefixCache() error {
 	switch {
 	case prefixCache.MinLeadBlocks < 0:
 		return fmt.Errorf("revisionGating.affinity.prefixCache.minLeadBlocks must be positive, got %d", prefixCache.MinLeadBlocks)
-	case prefixCache.MinLeadBlocks == 0:
+	case prefixCache.MinLeadTokens < 0:
+		return fmt.Errorf("revisionGating.affinity.prefixCache.minLeadTokens must be positive, got %d", prefixCache.MinLeadTokens)
+	case prefixCache.MinLeadTokens > 0 && prefixCache.MinLeadBlocks > 0:
+		return errors.New("revisionGating.affinity.prefixCache: set minLeadBlocks or minLeadTokens, not both")
+	case prefixCache.MinLeadBlocks == 0 && prefixCache.MinLeadTokens == 0:
 		prefixCache.MinLeadBlocks = DefaultPrefixCacheMinLeadBlocks
+	}
+	switch prefixCache.Order {
+	case "":
+		prefixCache.Order = CacheOrderKeyFirst
+	case CacheOrderKeyFirst, CacheOrderCacheFirst:
+	default:
+		return fmt.Errorf("revisionGating.affinity.prefixCache.order must be %s or %s, got %q", CacheOrderKeyFirst, CacheOrderCacheFirst, prefixCache.Order)
+	}
+	switch prefixCache.Fallback {
+	case "":
+		prefixCache.Fallback = CacheFallbackShare
+	case CacheFallbackShare:
+	case CacheFallbackLeastLoaded:
+		if prefixCache.Order != CacheOrderCacheFirst {
+			return fmt.Errorf("revisionGating.affinity.prefixCache.fallback %s requires order %s", CacheFallbackLeastLoaded, CacheOrderCacheFirst)
+		}
+		if len(g.Overflow.guards()) == 0 {
+			return fmt.Errorf("revisionGating.affinity.prefixCache.fallback %s requires revisionGating.overflow guards", CacheFallbackLeastLoaded)
+		}
+	default:
+		return fmt.Errorf("revisionGating.affinity.prefixCache.fallback must be %s or %s, got %q", CacheFallbackShare, CacheFallbackLeastLoaded, prefixCache.Fallback)
 	}
 	if prefixCache.ShareSlack == nil {
 		slack := DefaultPrefixCacheShareSlack

@@ -61,7 +61,7 @@ type Screener struct {
 	revisionDecisionStateKey fwkdl.StateKey
 	handle                   fwkplugin.Handle
 	localRevisionDecisions   *fwkplugin.PluginState
-	overflowGuard            fwksched.Filter
+	overflowGuards           []overflowGuard
 
 	// prefixCache, prefixMatchDataKey, and selections are set only when
 	// affinity.prefixCache is configured.
@@ -182,8 +182,8 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 	}
 	// The overflow guard runs inside Screen, on the endpoints scoped to this
 	// declaration, so it reads through what the Screener declares.
-	if c.overflowGuard != nil {
-		deps = rendezvous.MergeGuardConsumes(deps, c.overflowGuard)
+	for _, guard := range c.overflowGuards {
+		deps = rendezvous.MergeGuardConsumes(deps, guard.filter)
 	}
 	return deps
 }

@@ -147,6 +147,9 @@ func (c *Screener) chooseRevision(
 		}
 		return "", "", sourceSingle
 	}
+	if c.prefixCache != nil && c.prefixCache.Order == CacheOrderCacheFirst {
+		return c.chooseCacheFirst(ctx, request, endpoints, shares)
+	}
 	if key, source := c.affinityKey(ctx, request); source != sourceRandom {
 		drawn := pickRendezvousRevision(shares, key)
 		return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
@@ -158,6 +161,56 @@ func (c *Screener) chooseRevision(
 		return cached, c.overflowRevision(ctx, request, endpoints, shares, cached, func(withRoom map[string]float64) string {
 			return pickWeightedRevision(withRoom, draw)
 		}), sourceCache
+	}
+	drawn := pickWeightedRevision(shares, draw)
+	return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+		return pickWeightedRevision(withRoom, drawWithin(shares, drawn, draw))
+	}), sourceRandom
+}
+
+// chooseCacheFirst runs the prefix cache step before the affinity key: a
+// revision that leads on cached prefix keeps the request, and otherwise the
+// fallback places it.
+//
+//   - fallback share: a cached pick that lacks room overflows by share; with
+//     no lead, the affinity key or a random draw picks by share, then
+//     overflows, exactly as keyFirst does for keyed requests.
+//   - fallback leastLoaded: a cached pick with room stays; otherwise, and
+//     with no lead, the least saturated revision is chosen, preferring
+//     revisions with room.
+func (c *Screener) chooseCacheFirst(
+	ctx context.Context,
+	request *fwksched.InferenceRequest,
+	endpoints []fwksched.Endpoint,
+	shares map[string]float64,
+) (string, string, selectionSource) {
+	key, keySource := c.affinityKey(ctx, request)
+	draw := rand.Float64() //#nosec G404 -- traffic split across revisions, not security-sensitive
+	sharePick := func(within map[string]float64) string {
+		if keySource != sourceRandom {
+			return pickRendezvousRevision(within, key)
+		}
+		return pickWeightedRevision(within, draw)
+	}
+	leastLoaded := c.leastLoaded()
+	if cached := c.cacheRevision(ctx, request, endpoints, shares); cached != "" {
+		if !leastLoaded {
+			return cached, c.overflowRevision(ctx, request, endpoints, shares, cached, sharePick), sourceCache
+		}
+		if c.revisionHasRoom(ctx, request, c.guardEndpoints(endpoints), cached) {
+			return cached, cached, sourceCache
+		}
+		return cached, c.leastLoadedRevision(ctx, request, endpoints, shares, sharePick), sourceCache
+	}
+	if leastLoaded {
+		chosen := c.leastLoadedRevision(ctx, request, endpoints, shares, sharePick)
+		return chosen, chosen, sourceLoad
+	}
+	if keySource != sourceRandom {
+		drawn := pickRendezvousRevision(shares, key)
+		return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+			return pickRendezvousRevision(withRoom, key)
+		}), keySource
 	}
 	drawn := pickWeightedRevision(shares, draw)
 	return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {

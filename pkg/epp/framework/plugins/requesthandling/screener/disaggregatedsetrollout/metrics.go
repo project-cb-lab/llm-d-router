@@ -105,6 +105,9 @@ const (
 	// sourceCache is prefix cache affinity: the revision holding the longest
 	// cached prefix of a request with no affinity key.
 	sourceCache selectionSource = "cache"
+	// sourceLoad is the least saturated revision, for a cacheFirst request
+	// with no cache lead and fallback leastLoaded.
+	sourceLoad selectionSource = "load"
 	// sourceRandom is a weighted random draw: affinity is off or the request
 	// has nothing to key on.
 	sourceRandom selectionSource = "random"
