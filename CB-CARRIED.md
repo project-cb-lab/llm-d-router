@@ -14,6 +14,9 @@ When a row's PR is in the release this branch sits on, the next branch drops it.
 | Check each cache group at the reuse boundary | [#5355](https://github.com/llm-d/llm-d-router/pull/5355) | Inkling can reuse a prefix only if every required group has the history it needs. |
 | Use the full prompt length for draft windows | [#5428](https://github.com/llm-d/llm-d-router/pull/5428) | A partial block can supply enough draft history to make an Inkling prefix reusable. |
 | Account for peer pulls in prefill load | [#5375](https://github.com/llm-d/llm-d-router/pull/5375) | GLM and DeepSeek prefill workers pay the transfer cost for pulled tokens and compute only the remaining suffix. |
+| Shared sticky session table | [#5496](https://github.com/llm-d/llm-d-router/pull/5496), draft | Groundwork for the row below. |
+| Keep keyed sessions on their first rollout revision (`revisionGating.affinity.sticky`) | [#5633](https://github.com/llm-d/llm-d-router/pull/5633), open; backported without trafficSplit (#5430) and StateTTL (#4739) | P/D routers with prefix revision affinity (GLM 5.3): live sessions stop moving to the new revision when its pods turn Ready (#5214). Proof of concept. |
+| p2p-syncer implements `CrossReplicaPeerReader` | [#4854](https://github.com/llm-d/llm-d-router/pull/4854), merged to main after v1.1.0 | Sticky sessions need it to share the table over `p2p-syncer`; without it each replica keeps its own table. Also moves approx-prefix peer merging off the request path. |
 
 Dropped from `releases/cb-2026.12.01`: the `filter` label on `llm_d_epp_prefix_gpu_miss_tokens_total`, proposed upstream
 as llm-d/llm-d-router#5244. Without it the GLM wide-EP panel shows one "removed by a filter" line instead of one per filter.
