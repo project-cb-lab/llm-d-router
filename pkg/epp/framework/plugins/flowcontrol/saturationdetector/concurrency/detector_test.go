@@ -111,6 +111,11 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			wantError:  true,
 		},
 		{
+			name:       "negative_pending_limit",
+			configJSON: []byte(`{"maxPendingDispatches":-1}`),
+			wantError:  true,
+		},
+		{
 			name:       "invalid max token concurrency",
 			configJSON: []byte(`{"maxTokenConcurrency": 0}`),
 			wantError:  true,
@@ -351,6 +356,21 @@ func TestDetector_DispatchReservations(t *testing.T) {
 			detector.ReserveDispatch(fmt.Sprintf("hybrid-%d", i))
 		}
 		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+	})
+
+	t.Run("placement_limit_releases_after_handoff", func(t *testing.T) {
+		t.Parallel()
+		params := fwkplugin.StrictDecoder([]byte(`{"concurrencyMode":"hybrid","maxPendingDispatches":2,"maxConcurrency":100}`))
+		p, err := ConcurrencyDetectorFactory("test", params, fwkplugin.NewEppHandle(t.Context(), nil))
+		require.NoError(t, err)
+		d := p.(*detector)
+		pool := []datalayer.Endpoint{endpoint}
+		require.True(t, d.ReserveDispatch("a"))
+		require.InDelta(t, 0.01, d.Saturation(ctx, pool), 1e-6)
+		require.True(t, d.ReserveDispatch("b"))
+		require.Equal(t, 1.0, d.Saturation(ctx, pool))
+		require.True(t, d.ReleaseDispatch("a"))
+		require.InDelta(t, 0.01, d.Saturation(ctx, pool), 1e-6)
 	})
 
 	t.Run("token mode is unchanged", func(t *testing.T) {

@@ -44,6 +44,10 @@ type apiConfig struct {
 	// Defaults to 100 if unset.
 	MaxConcurrency *int64 `json:"maxConcurrency,omitempty"`
 
+	// MaxPendingDispatches bounds requests between dispatch and PreRequest on this replica.
+	// Zero disables the limit.
+	MaxPendingDispatches int64 `json:"maxPendingDispatches,omitempty"`
+
 	// Headroom defines the allowed burst capacity above the ideal threshold (MaxConcurrency or
 	// MaxTokenConcurrency), expressed as a multiplier (e.g., 0.2 for 20%).
 	//
@@ -137,6 +141,7 @@ const (
 
 // config is the internal, fully-validated configuration used by the detector.
 type config struct {
+	maxPendingDispatches     int64
 	maxConcurrency           int64
 	headroom                 float64
 	mode                     concurrencyMode
@@ -183,6 +188,7 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	}
 
 	return &config{
+		maxPendingDispatches:     safeCfg.MaxPendingDispatches,
 		maxConcurrency:           *safeCfg.MaxConcurrency,
 		headroom:                 *safeCfg.Headroom,
 		mode:                     *safeCfg.ConcurrencyMode,
@@ -216,6 +222,10 @@ func applyDefaults(cfg *apiConfig) {
 // It aggregates all validation failures.
 func validateConfig(cfg *apiConfig) error {
 	var errs []error
+
+	if cfg.MaxPendingDispatches < 0 {
+		errs = append(errs, fmt.Errorf("maxPendingDispatches must be non-negative, got %d", cfg.MaxPendingDispatches))
+	}
 
 	if cfg.MaxConcurrency != nil && *cfg.MaxConcurrency <= 0 {
 		errs = append(errs, fmt.Errorf("maxConcurrency must be strictly positive, got %d", *cfg.MaxConcurrency))

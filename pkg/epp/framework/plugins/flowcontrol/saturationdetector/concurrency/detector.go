@@ -260,6 +260,12 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
 	pendingDispatches := d.pendingDispatches.Load()
+	// The renderer runs before endpoint placement. Bound this replica's outstanding
+	// work independently of the peer counts used for pool capacity.
+	var placementFloor float64
+	if limit := d.config.maxPendingDispatches; limit > 0 && pendingDispatches >= limit {
+		placementFloor = 1
+	}
 	if peers := d.peers.Load(); peers != nil {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
@@ -269,7 +275,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 
 	switch d.config.mode {
 	case modeTokens:
-		return ratio(tokInflight, tokCapacity)
+		return max(placementFloor, ratio(tokInflight, tokCapacity))
 	case modeHybrid:
 		if endpointCount == 0 {
 			return 1.0
@@ -278,12 +284,13 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// request ratio also counts pending dispatches. With uniform capacities the token
 		// ratio never exceeds the per-endpoint average.
 		return max(
+			placementFloor,
 			hybridSatSum/float64(endpointCount),
 			ratio(reqInflight+pendingDispatches, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return max(placementFloor, ratio(reqInflight+pendingDispatches, reqCapacity))
 	}
 }
 
