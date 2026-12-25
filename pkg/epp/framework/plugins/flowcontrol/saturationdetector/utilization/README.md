@@ -28,7 +28,7 @@ The global pool saturation is the average of the endpoint scores:
 **Operational dependency:** under `saturated`, a fleet-wide scrape outage pins
 `flow_control_pool_saturation` at 1.0 and halts dispatch entirely. The `flow_control_stale_endpoints` gauge and a
 rate-limited detector log distinguish this from genuine overload: stale endpoints read exactly 1.0, while genuine
-oversubscription typically reads above 1.0. `saturated` is the default because admitting blind on missing
+oversubscription typically reads above 1.0 unless `capEndpointSaturation` is enabled. `saturated` is the default because admitting blind on missing
 data risks overloading model servers with no backpressure signal at all. Staleness also tends to correlate with
 overload: a server too busy to serve its metrics endpoint is often the one that is saturated, so `ignore`
 discounts the endpoints most likely to be overloaded from the backpressure signal. Deployments whose availability budget cannot absorb a dispatch halt
@@ -83,6 +83,7 @@ It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-loa
 The plugin accepts JSON parameters decoding to the following fields:
 
 - `queueDepthThreshold` (`int`): Target waiting queue depth limit. Serves as the "ideal" queue capacity for a single endpoint. Must be > 0. (Default: `5`)
+- `capEndpointSaturation` (`bool`) limits each endpoint's score to 1 before averaging. The scheduling filter still checks the full queue depth and KV usage. Defaults to `false`.
 - `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `0.8`)
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
 - `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)

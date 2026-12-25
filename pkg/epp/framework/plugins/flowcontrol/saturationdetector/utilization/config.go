@@ -71,6 +71,9 @@ type apiConfig struct {
 	// Defaults to 5 if unset.
 	QueueDepthThreshold *int `json:"queueDepthThreshold,omitempty"`
 
+	// CapEndpointSaturation limits each endpoint's contribution to the pool average to 1.
+	CapEndpointSaturation bool `json:"capEndpointSaturation,omitempty"`
+
 	// KVCacheUtilThreshold defines the saturation threshold for an endpoint's KV cache memory
 	// utilization, expressed as a fraction in [0.0, 1.0].
 	//
@@ -129,6 +132,7 @@ type apiConfig struct {
 // Config is the internal, fully-validated configuration used by the detector.
 type Config struct {
 	QueueDepthThreshold       int
+	CapEndpointSaturation     bool
 	KVCacheUtilThreshold      float64
 	MetricsStalenessThreshold time.Duration
 	Headroom                  float64
@@ -153,6 +157,7 @@ func buildConfig(apiCfg *apiConfig) (*Config, error) {
 
 	return &Config{
 		QueueDepthThreshold:       *safeCfg.QueueDepthThreshold,
+		CapEndpointSaturation:     safeCfg.CapEndpointSaturation,
 		KVCacheUtilThreshold:      *safeCfg.KVCacheUtilThreshold,
 		MetricsStalenessThreshold: safeCfg.MetricsStalenessThreshold.Duration,
 		Headroom:                  *safeCfg.Headroom,

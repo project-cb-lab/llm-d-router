@@ -170,6 +170,8 @@ func (d *Detector) TypedName() fwkplugin.TypedName {
 //
 //	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold)
 //
+// With CapEndpointSaturation, each pod contributes at most 1 to the average.
+//
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
 //
@@ -226,7 +228,11 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
-		totalScore += max(qRatio, kvRatio)
+		score := max(qRatio, kvRatio)
+		if d.config.CapEndpointSaturation {
+			score = min(score, 1.0)
+		}
+		totalScore += score
 	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)

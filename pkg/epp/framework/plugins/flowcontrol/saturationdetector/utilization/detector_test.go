@@ -313,6 +313,26 @@ func TestDetector_Saturation(t *testing.T) {
 	}
 }
 
+func TestDetector_CapEndpointSaturation(t *testing.T) {
+	t.Parallel()
+
+	params := fwkplugin.StrictDecoder([]byte(`{"queueDepthThreshold":2,"kvCacheUtilThreshold":1,"capEndpointSaturation":true}`))
+	plugin, err := UtilizationDetectorFactory("waiting-queue", params, fwkplugin.NewEppHandle(
+		t.Context(), func() []types.NamespacedName { return nil }))
+	require.NoError(t, err)
+	detector := plugin.(*Detector)
+	now := time.Now()
+	busy := makePodMetric("busy", 133, 0.99, now)
+	warm := makePodMetric("warm", 0, 0.59, now)
+	idle := makePodMetric("idle", 0, 0, now)
+	require.InDelta(t, 0.53, detector.Saturation(t.Context(), []fwkdl.Endpoint{busy, warm, idle}), 1e-4)
+	require.InDelta(t, 1.0, detector.Saturation(t.Context(), []fwkdl.Endpoint{busy, makePodMetric("full", 2, 0, now)}), 1e-4)
+
+	hot := makeSchedulingEndpoint("busy", 133, 0.99, now)
+	free := makeSchedulingEndpoint("idle", 0, 0, now)
+	require.Equal(t, []fwksched.Endpoint{free}, detector.Filter(t.Context(), nil, []fwksched.Endpoint{hot, free}))
+}
+
 func TestDetector_SaturationIgnorePolicy(t *testing.T) {
 	t.Parallel()
 
